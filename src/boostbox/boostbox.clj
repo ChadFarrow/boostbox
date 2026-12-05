@@ -27,6 +27,8 @@
             [boostbox.boostagram :as bg]
             [boostbox.appkeys :as appkeys]
             [boostbox.version :as version]
+            [boostbox.validate :as validate]
+            [boostbox.ratelimit :as rl]
             [clojure.string :as str]
             [malli.core :as m]
             [malli.util :as mu]))
@@ -78,6 +80,8 @@
         ;; One key per app, by hash, with scopes. Never stops the boot: the
         ;; errors are logged by -main, which starts the logger.
         {app-keys :entries app-key-errors :errors} (appkeys/parse (get-env "BB_APP_KEYS" ""))
+        ;; The bot's token for GET /v1/announce/queue. Unset, the route answers 404.
+        announce-queue-token (str/trim (get-env "BB_ANNOUNCE_QUEUE_TOKEN" ""))
         max-body-size (Long/parseLong (get-env "BB_MAX_BODY" "102400"))
         ;; What the boost banner signs itself with. The banner is served by
         ;; this app but only ever appears on the bot's notes, so it carries the
@@ -89,7 +93,8 @@
         base-config {:env env :storage storage :port port :base-url base-url
                      :banner-wordmark banner-wordmark
                      :allowed-keys allowed-keys :max-body-size max-body-size
-                     :app-keys app-keys :app-key-errors app-key-errors}
+                     :app-keys app-keys :app-key-errors app-key-errors
+                     :announce-queue-token announce-queue-token}
         storage-config (case storage
                          "FS" {:root-path (get-env "BB_FS_ROOT_PATH" "boosts")}
                          "S3" {:endpoint (parse-s3-endpoint (get-env "BB_S3_ENDPOINT"))
@@ -133,7 +138,12 @@
 (defprotocol IStorage
   (store [this id data])
   (retrieve [this id])
-  (list-all [this]))
+  (list-all [this])
+  ;; Raw objects beside the boosts, by key: the announce queue. A key must
+  ;; never end in `<ULID>.json`, or list-all would read it as a boost.
+  (put-object [this key content])
+  (get-object [this key])
+  (list-keys [this prefix]))
 
 ;; ~~~~~~~~~~~~~~~~~~~ FS ~~~~~~~~~~~~~~~~~~~
 (defn timestamp->prefix
@@ -173,7 +183,23 @@
       (->> json-files
            (map #(try (json/read-value %) (catch Exception _ nil)))
            (remove nil?)
-           (sort-by #(get % "id") #(compare %2 %1))))))
+           (sort-by #(get % "id") #(compare %2 %1)))))
+  (put-object [_ key content]
+    (let [f (io/file root-path key)]
+      (-> f .getParentFile .mkdirs)
+      (spit f content :encoding "UTF-8")))
+  (get-object [_ key]
+    (let [f (io/file root-path key)]
+      (when (.isFile f) (slurp f :encoding "UTF-8"))))
+  (list-keys [_ prefix]
+    (let [dir (io/file root-path prefix)]
+      (if (.isDirectory dir)
+        (->> (.listFiles dir)
+             (filter #(.isFile ^java.io.File %))
+             (map #(str prefix (.getName ^java.io.File %)))
+             sort
+             vec)
+        []))))
 
 ;; ~~~~~~~~~~~~~~~~~~~ S3 ~~~~~~~~~~~~~~~~~~~
 (defn s3-client
@@ -210,6 +236,20 @@
     (throw (ex-info (str "AWS Error during " operation) response)))
   response)
 
+(defn- s3-list-prefix
+  "Every key under `prefix`, across pages."
+  [s3c bucket-name prefix]
+  (loop [token nil acc []]
+    (let [resp (check-aws-response
+                (aws/invoke s3c {:op :ListObjectsV2
+                                 :request (cond-> {:Bucket bucket-name :Prefix prefix}
+                                            token (assoc :ContinuationToken token))})
+                "S3Storage list-keys")
+          acc (into acc (map :Key) (:Contents resp))]
+      (if (and (:IsTruncated resp) (:NextContinuationToken resp))
+        (recur (:NextContinuationToken resp) acc)
+        acc))))
+
 (defrecord S3Storage [client bucket]
   IStorage
   (store [_ id data]
@@ -232,7 +272,17 @@
                     (when-not (contains? get-response :cognitect.anomalies/category)
                       (json/read-value (:Body get-response))))))
            (remove nil?)
-           (sort-by #(get % "id") #(compare %2 %1))))))
+           (sort-by #(get % "id") #(compare %2 %1)))))
+  (put-object [_ key content]
+    (check-aws-response (s3-put client bucket key "application/json" content)
+                        "S3Storage put-object"))
+  (get-object [_ key]
+    (let [resp (s3-get client bucket key)]
+      (if (= :cognitect.anomalies/not-found (:cognitect.anomalies/category resp))
+        nil
+        (slurp (:Body (check-aws-response resp "S3Storage get-object"))))))
+  (list-keys [_ prefix]
+    (vec (sort (s3-list-prefix client bucket prefix)))))
 
 ;; ~~~~~~~~~~~~~~~~ IStorage Utils ~~~~~~~~~~~~~~~~
 
@@ -908,6 +958,12 @@
 (defn- subs-max [^String s n]
   (if (< n (count s)) (subs s 0 n) s))
 
+(defn- string-keys
+  "A decoded JSON object with the keys as sent: muuntaja makes them keywords."
+  [m]
+  (when (map? m)
+    (into {} (map (fn [[k v]] [(if (keyword? k) (subs (str k) 1) (str k)) v])) m)))
+
 (defn bolt11-desc [action url message]
   (if-let [s (seq message)]
     (let [s-len (count s)
@@ -942,6 +998,19 @@
         ;; app still on it shows here as "legacy", with the name it sends.
         (u/log ::boost-stored :id id :key-id (:id (::app request))
                :app-name (some-> (:app_name boost) str (subs-max 100)))
+        ;; Warn only: every record on tardbox passed these on 2026-12-04, so
+        ;; an app that starts failing one is found here before any rule can
+        ;; refuse it. Rule and field names only, never the content. Its own
+        ;; try: the boost is already stored, and a warning must never turn
+        ;; that into a 500.
+        (try
+          (let [failures (validate/check (string-keys body-params) :store)]
+            (when (seq failures)
+              (u/log ::validation-warn :id id :key-id (:id (::app request))
+                     :app-name (some-> (:app_name boost) str (subs-max 100))
+                     :rules (validate/rule-names failures))))
+          (catch Exception e
+            (u/log ::validation-error :id id :exception-class (.getName (class e)))))
         {:status 201
          :body {:id id
                 :url url
@@ -1045,6 +1114,295 @@
           (u/log ::banner-render-failed :error (ex-message e))
           {:status 502 :body {:error "banner render failed"}})))))
 
+;; ~~~~~~~~~~~~~~~~~~~ POST /v1/announce ~~~~~~~~~~~~~~~~~~~
+;;
+;; An app that paid a boost sends its metadata here, and Boostr_Bot posts it to
+;; Nostr: the Boostr split's note, with no split. This process never signs; it
+;; stores the record, as POST /boost does, and writes a queue entry the bot
+;; pulls (GET /v1/announce/queue). Only an app key with the `announce` scope
+;; opens it -- never a BB_ALLOWED_KEYS key, which many apps share.
+
+(def announce-prefix "announce/")
+
+(defn announce-queue-key
+  "`announce/YYYY/MM/DD/<ULID>.req`, named by a ULID minted when the entry is
+   written -- never by the record's own id, which can be an hour old (form B)
+   and would land behind the bot's cursor. Not `.json`: boost-key? would read
+   that as a boost and draw it on the homepage."
+  [queue-id]
+  (str announce-prefix (timestamp->prefix (ulid/ulid->timestamp queue-id)) "/" queue-id ".req"))
+
+(defn announced-key
+  "The mark that a record is queued, named by the record's id. Outside the day
+   folders, so the queue never lists it."
+  [boost-id]
+  (str announce-prefix "boost/" boost-id ".req"))
+
+(def announce-max-body
+  "Bytes. The largest record stored by 2026-12-04 was 1,283."
+  8192)
+
+(def ^:private minute-ms 60000)
+(def ^:private hour-ms 3600000)
+(def ^:private day-ms 86400000)
+
+(def default-app-limits {:per-min 30 :per-day 1000})
+(def sender-limits [{:window-ms minute-ms :max 5} {:window-ms day-ms :max 100}])
+(def anonymous-limits
+  "Boosts with no sender_npub and no sender_id share one bucket per app."
+  [{:window-ms minute-ms :max 10}])
+(def show-limits [{:window-ms hour-ms :max 60}])
+(def failed-key-limits [{:window-ms minute-ms :max 20}])
+
+(def ^:private retry-ttl-ms day-ms)
+(def ^:private max-retries 10000)
+
+(defn announce-state
+  "Built once in `serve`: the rate limits and the index that answers a retry."
+  []
+  {:limits (rl/limiter) :failed (rl/limiter) :retries (atom {})})
+
+(defn- recall-retry [retries k now]
+  (let [e (get @retries k)]
+    (when (and e (< (- now (:at e)) retry-ttl-ms)) (:answer e))))
+
+(defn- remember-retry! [retries k answer now]
+  (swap! retries
+         (fn [m]
+           (let [m (if (< (count m) max-retries)
+                     m
+                     (into {} (filter #(< (- now (:at (val %))) retry-ttl-ms)) m))
+                 m (if (< (count m) max-retries) m {})]
+             (assoc m k {:at now :answer answer})))))
+
+(defn- announce-limits
+  "Per app, per sender within the app, and per show across apps."
+  [app body]
+  (let [sender (some #(validate/present body %) ["sender_npub" "sender_id"])
+        show (some #(let [g (validate/present body %)]
+                      (when (bg/valid-feed-guid? g) (str/lower-case (str/trim g))))
+                   ["feed_guid" "guid" "remote_feed_guid"])]
+    (cond-> [[[:app (:id app)]
+              [{:window-ms minute-ms :max (:per-min app (:per-min default-app-limits))}
+               {:window-ms day-ms :max (:per-day app (:per-day default-app-limits))}]]
+             (if sender
+               [[:sender (:id app) (str sender)] sender-limits]
+               [[:anonymous (:id app)] anonymous-limits])]
+      show (conj [[:show show] show-limits]))))
+
+(defn- refusal
+  "400 for malformed data, 422 when it is well formed but not a boost to post."
+  [failures]
+  {:status (if (every? (comp validate/announce-only-rules :rule) failures) 422 400)
+   :body {:error "invalid boost" :rules (validate/rule-names failures)}})
+
+(defn- too-many [wait]
+  {:status 429 :headers {"retry-after" (str wait)} :body {:error "too many requests"}})
+
+(defn announce-record
+  "The record an announced boostagram is stored as: the bot's own shape
+   (bg/->boost-payload) for the whole boost, dated now, with the feed address
+   and the message as sent, and the app the key belongs to."
+  [body app-id now-sec]
+  (let [b (bg/normalize body)
+        total (:value-msat-total b)
+        message (some-> (validate/present body "message") str str/trim)]
+    (cond-> (-> (bg/->boost-payload b {:received-msat total :settled-at now-sec})
+                ;; the note stands for the whole boost, not one split
+                (dissoc "recipient_name")
+                (assoc "announce" {"app" app-id}))
+      (:url b) (assoc "url" (:url b))
+      message (assoc "message" message))))
+
+(defn- fold [s] (some-> s str str/trim str/lower-case not-empty))
+
+(defn- enqueue!
+  "Queue record `boost-id` for the bot, then mark it queued. The entry names
+   the app from the key list, by id and by the name Chad gave it: the note's
+   `app` tag uses that name, not the body's."
+  [storage app boost-id]
+  (let [queue-id (gen-ulid)]
+    (.put-object storage (announce-queue-key queue-id)
+                 (json/write-value-as-string {"boost_id" boost-id "app" (:id app) "app_name" (:name app)}))
+    (.put-object storage (announced-key boost-id) (json/write-value-as-string {"queue_id" queue-id}))
+    queue-id))
+
+(defn- announce-existing
+  "Form B, {\"boost_id\": ...}: queue a record the app stored with POST /boost
+   before it paid by LNURL, so one boost does not get two records."
+  [cfg storage {:keys [limits]} app body now]
+  (let [id (validate/present body "boost_id")]
+    (cond
+      (< 1 (count body))
+      (refusal [{:rule :boost-id-with-other-fields :field "boost_id"}])
+
+      (not (and (string? id) (valid-ulid? id)))
+      (refusal [{:rule :bad-boost-id :field "boost_id"}])
+
+      (< leg-window-ms (- now (ulid/ulid->timestamp id)))
+      (assoc (refusal [{:rule :too-old :field "boost_id"}]) :status 422)
+
+      (.get-object storage (announced-key id))
+      {:status 200 :body {:id id :url (str (:base-url cfg) "/boost/" id)
+                          :announce {:status "duplicate"}}}
+
+      :else
+      (let [record (try (.retrieve storage id)
+                        (catch clojure.lang.ExceptionInfo e
+                          (when-not (= :cognitect.anomalies/not-found
+                                       (:cognitect.anomalies/category (ex-data e)))
+                            (throw e))))]
+        (cond
+          (nil? record)
+          {:status 404 :body {:error "unknown boost" :id id}}
+
+          ;; the record's app_name is what that app wrote, and the key list's
+          ;; name is Chad's: one app cannot announce another's records
+          (not= (fold (get record "app_name")) (fold (:name app)))
+          (assoc (refusal [{:rule :other-app :field "app_name"}]) :status 403)
+
+          :else
+          (let [failures (validate/check record :announce now)]
+            (cond
+              (seq failures)
+              (do (u/log ::announce-refused :key-id (:id app) :rules (validate/rule-names failures))
+                  (refusal failures))
+
+              :else
+              (if-let [wait (rl/take! limits (announce-limits app record) now)]
+                (do (u/log ::announce-rate-limited :key-id (:id app)) (too-many wait))
+                (let [url (str (:base-url cfg) "/boost/" id)]
+                  (enqueue! storage app id)
+                  (u/log ::announce-accepted :id id :key-id (:id app) :form :boost-id)
+                  {:status 202
+                   :body {:id id :url url
+                          :desc (bolt11-desc (get record "action") url (get record "message"))
+                          :announce {:status "queued"}}})))))))))
+
+(defn announce-boost
+  "POST /v1/announce. Form A: the boostagram itself, as an app puts it in TLV
+   7629169 (bLIP-10 or BoostBox names). Form B: {\"boost_id\": ...}."
+  [cfg storage pages {:keys [limits retries] :as announce}]
+  (fn [request]
+    (let [app (::app request)
+          now (System/currentTimeMillis)
+          body (string-keys (:body-params request))]
+      (cond
+        (< announce-max-body (long (::body-size request 0)))
+        {:status 413 :body {:error "payload too large"}}
+
+        (nil? body)
+        (refusal [{:rule :not-an-object}])
+
+        (contains? body "boost_id")
+        (announce-existing cfg storage announce app body now)
+
+        (contains? body "announce")
+        (refusal [{:rule :reserved-field :field "announce"}])
+
+        :else
+        (let [failures (validate/check body :announce now)]
+          (if (seq failures)
+            (do (u/log ::announce-refused :key-id (:id app) :rules (validate/rule-names failures))
+                (refusal failures))
+            (let [retry-key [(:id app) (str/trim (str (some #(validate/present body %) ["uuid" "group"])))]]
+              (if-let [answer (recall-retry retries retry-key now)]
+                {:status 200 :body (assoc answer :announce {:status "duplicate"})}
+                (if-let [wait (rl/take! limits (announce-limits app body) now)]
+                  (do (u/log ::announce-rate-limited :key-id (:id app)) (too-many wait))
+                  (let [id (gen-ulid)
+                        url (str (:base-url cfg) "/boost/" id)
+                        record (assoc (announce-record body (:id app) (quot now 1000)) "id" id)
+                        answer {:id id :url url
+                                :desc (bolt11-desc "boost" url (get record "message"))}]
+                    (try
+                      (.store storage id record)
+                      (enqueue! storage app id)
+                      (remember-retry! retries retry-key answer now)
+                      (u/log ::announce-accepted :id id :key-id (:id app) :form :boostagram)
+                      {:status 202 :body (assoc answer :announce {:status "queued"})}
+                      (catch Exception e
+                        {:status 500 ::exception e :body {:error "error during boost storage"}})
+                      (finally
+                        (invalidate-pages! pages)))))))))))))
+
+(defn announce-auth-middleware
+  "The announce scope, and at most `failed-key-limits` wrong keys a minute from
+   one caller; past that a wrong key gets 429. A right key always passes: the
+   caller is whatever the proxy headers say, so anyone could otherwise spend an
+   app's allowance with that app's address. This slows a guesser and is not a
+   control -- a 256-bit key is not guessed."
+  [cfg failed]
+  (let [inner (auth-middleware cfg :announce)]
+    (fn [handler]
+      (let [h (inner handler)]
+        (fn [request]
+          (let [response (h request)]
+            (if (not= 401 (:status response))
+              response
+              (let [check [[[:failed (client-address request)] failed-key-limits]]
+                    now (System/currentTimeMillis)]
+                (or (some-> (rl/take! failed check now) too-many)
+                    response)))))))))
+
+;; ~~~~~~~~~~~~~~~~~~~ GET /v1/announce/queue ~~~~~~~~~~~~~~~~~~~
+
+(def queue-max-limit 50)
+(def queue-default-limit 20)
+(def queue-reach-days
+  "How far back a pull with no cursor, or an old one, looks."
+  7)
+
+(defn- bearer [request]
+  (some->> (get-in request [:headers "authorization"])
+           (re-matches #"(?i)bearer\s+(\S+)\s*")
+           second))
+
+(defn queue-entries
+  "Queue entries after the ULID `after` (or from `queue-reach-days` ago), oldest
+   first, at most `limit`, each with its stored record."
+  [cfg storage after limit now]
+  (let [start (max (- now (* queue-reach-days day-ms))
+                   (if after (ulid/ulid->timestamp after) 0))
+        days (take-while #(<= (quot % day-ms) (quot now day-ms))
+                         (iterate #(+ % day-ms) start))
+        ids (->> days
+                 (map #(str announce-prefix (timestamp->prefix %) "/"))
+                 distinct
+                 (mapcat #(.list-keys storage %))
+                 (keep #(second (re-find #"/([0-9A-Z]{26})\.req$" %)))
+                 (filter valid-ulid?)
+                 (filter #(or (nil? after) (pos? (compare % after))))
+                 sort
+                 (take limit))]
+    ;; An entry with no readable record is still listed, so the cursor passes it.
+    (vec (for [qid ids
+               :let [entry (some-> (.get-object storage (announce-queue-key qid)) json/read-value)
+                     boost-id (get entry "boost_id")
+                     boost-id (when (and (string? boost-id) (valid-ulid? boost-id)) boost-id)]]
+           {"id" qid
+            "boost_id" boost-id
+            "url" (some->> boost-id (str (:base-url cfg) "/boost/"))
+            "app" (get entry "app")
+            "app_name" (get entry "app_name")
+            "record" (when boost-id (try (.retrieve storage boost-id) (catch Exception _ nil)))}))))
+
+(defn announce-queue
+  "The bot's pull. 404 until BB_ANNOUNCE_QUEUE_TOKEN is set."
+  [cfg storage]
+  (fn [request]
+    (let [token (:announce-queue-token cfg)
+          after (not-empty (get-in request [:query-params "after"]))
+          limit (try (Long/parseLong (str (get-in request [:query-params "limit"] queue-default-limit)))
+                     (catch Exception _ nil))]
+      (cond
+        (str/blank? token) {:status 404 :body {:error "not found"}}
+        (not (appkeys/same-secret? token (bearer request))) {:status 401 :body {:error :unauthorized}}
+        (and after (not (valid-ulid? after))) {:status 400 :body {:error "after must be a ULID"}}
+        (not (and limit (<= 1 limit queue-max-limit))) {:status 400 :body {:error "limit must be 1 to 50"}}
+        :else {:status 200
+               :body {:entries (queue-entries cfg storage after limit (System/currentTimeMillis))}}))))
+
 ;; ~~~~~~~~~~~~~~~~~~~ Page artwork ~~~~~~~~~~~~~~~~~~~
 (defn asset-handler
   "Serve one of the images in `boostbox.images`. Its path carries a hash of
@@ -1058,7 +1416,7 @@
                "cache-control" "public, max-age=31536000, immutable"}
      :body (java.io.ByteArrayInputStream. bytes)}))
 
-(defn routes [cfg storage pages]
+(defn routes [cfg storage pages announce]
   [["/" {:get {:no-doc true :handler (homepage storage pages)}}]
    ["/og/boost.png" {:get {:no-doc true :handler (boost-banner cfg)}}]
    [(:path images/v4vbox) {:get {:no-doc true :handler (asset-handler images/v4vbox)}}]
@@ -1068,10 +1426,15 @@
                                             :description "simple API to store boost metadata"
                                             :version version/version}
                                      :tags [{:name "boosts" :description "boost api"}
+                                            {:name "announce" :description "post a paid boost to Nostr as Boostr_Bot"}
                                             {:name "admin" :description "admin api"}]
                                      :securityDefinitions {"auth" {:type :apiKey
                                                                    :in :header
-                                                                   :name "x-api-key"}}
+                                                                   :name "x-api-key"}
+                                                           "bearer" {:type :apiKey
+                                                                     :in :header
+                                                                     :name "Authorization"
+                                                                     :description "Bearer <app key with the announce scope>"}}
                                      :definitions {}}}}]
    ["/health" {:get {:handler (fn [_] {:status 200 :body {:status :ok}})
                      :tags #{"admin"}
@@ -1090,6 +1453,34 @@
                      :swagger {:security [{"auth" []}]}
                      :parameters {:body BoostMetadata}
                      :responses {201 {:body [:map [:id :string] [:url :string] [:desc :string]]}}}}]
+   ["/v1/announce" {:post {:handler (announce-boost cfg storage pages announce)
+                           :middleware [(announce-auth-middleware cfg (:failed announce))]
+                           :tags #{"announce"}
+                           :summary "Post a paid boost to Nostr as Boostr_Bot"
+                           :description (str "Send a boost after it settled. Body: the boostagram as in "
+                                             "TLV 7629169 (bLIP-10 or BoostBox names), with uuid and the "
+                                             "feed's podcast:guid; or {\"boost_id\": \"<id>\"} for a record "
+                                             "stored with POST /boost in the last 60 minutes. Server to "
+                                             "server only. 202 queued, 200 duplicate (same uuid), 400 "
+                                             "malformed, 401 no or wrong key, 413 over 8 KB, 422 not a "
+                                             "boost to post, 429 rate limit (Retry-After). Errors name "
+                                             "each rule.")
+                           :swagger {:security [{"bearer" []}]
+                                     :consumes ["application/json"]
+                                     :parameters [{:in "body" :name "body" :required true
+                                                   :schema {:type "object"
+                                                            :example {"action" "boost"
+                                                                      "uuid" "4f1c6e2a-8f0d-4b5e-9a3c-2d7e1b6f9a10"
+                                                                      "value_msat_total" 100000
+                                                                      "app_name" "My App"
+                                                                      "sender_name" "Satoshi"
+                                                                      "message" "Great show"
+                                                                      "guid" "72d5e069-f907-5ee7-b0d7-45404f4f0aa5"
+                                                                      "episode_guid" "https://example.com/ep/1"
+                                                                      "podcast" "A Show"
+                                                                      "episode" "Episode 1"
+                                                                      "url" "https://example.com/feed.xml"}}}]}}}]
+   ["/v1/announce/queue" {:get {:no-doc true :handler (announce-queue cfg storage)}}]
    ["/boost/:id" {:get {:handler (get-boost-by-id cfg storage)
                         :tags #{"boosts"}
                         :summary "lookup boost by id"
@@ -1108,12 +1499,18 @@
   {:name ::cors
    :wrap (fn [handler]
            (fn [request]
-             (if (= :options (:request-method request))
+             (cond
+               ;; Server to server only: a key in a page is a public key.
+               (str/starts-with? (str (:uri request)) "/v1/")
+               (handler request)
+
+               (= :options (:request-method request))
                {:status 204
                 :headers {"Access-Control-Allow-Origin" "*"
                           "Access-Control-Allow-Methods" "GET, HEAD, POST, OPTIONS"
                           "Access-Control-Allow-Headers" "Content-Type, X-API-Key"
                           "Access-Control-Max-Age" "3600"}}
+               :else
                (let [response (handler request)]
                  (assoc-in response [:headers "Access-Control-Allow-Origin"] "*")))))})
 
@@ -1135,12 +1532,13 @@
         request (if body-stream (assoc request :body (java.io.ByteArrayInputStream. body-bytes)) request)]
         (if (< max-body-size body-size)
           {:status 413 :body {:error "payload too large"}}
-          (handler request))))))
+          ;; a route with a smaller limit reads it here
+          (handler (assoc request ::body-size body-size)))))))
 
-(defn http-handler [cfg storage pages]
+(defn http-handler [cfg storage pages announce]
   (ring/ring-handler
    (ring/router
-    (routes cfg storage pages)
+    (routes cfg storage pages announce)
     {:data {:muuntaja muuntaja/instance
             :coercion (reitit.coercion.malli/create
                        {:error-keys #{:in :humanized}
@@ -1221,7 +1619,10 @@
   (let [env (:env cfg)
         dev (= env "DEV")
         pages (page-cache homepage-ttl-ms)
-        handler-factory (fn [] (runner (http-handler cfg storage pages)))
+        ;; rate limits and the retry index outlive the handler, which DEV
+        ;; rebuilds on every request
+        announce (announce-state)
+        handler-factory (fn [] (runner (http-handler cfg storage pages announce)))
         handler (if dev (ring/reloading-ring-handler handler-factory) (handler-factory))]
     (httpd/start-server
      handler

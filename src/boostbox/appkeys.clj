@@ -95,6 +95,14 @@
   (MessageDigest/isEqual (.getBytes a StandardCharsets/UTF_8)
                          (.getBytes b StandardCharsets/UTF_8)))
 
+(defn same-secret?
+  "Whether `presented` is `expected`, compared by hash so the time taken says
+   nothing about either. Blank never matches."
+  [expected presented]
+  (boolean (and (string? expected) (string? presented)
+                (not (str/blank? expected)) (not (str/blank? presented))
+                (same-hash? (sha256-hex expected) (sha256-hex presented)))))
+
 (defn authenticate
   "The entry `presented` is the key of, if that entry holds `scope`; else nil.
    A key of BB_ALLOWED_KEYS answers `legacy-entry`, and only for `:store`."

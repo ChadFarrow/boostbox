@@ -61,11 +61,14 @@
            (str (str/trimr (subs s 0 max-len)) "…")
            s))))))
 
-(defn- ->int [v]
+(defn- ->int
+  "A long, or nil. Total: a payer can send 1e30 or a 40-digit integer, and
+   `long` throws on both."
+  [v]
   (cond
     (nil? v) nil
-    (integer? v) (long v)
-    (number? v) (long v)
+    (integer? v) (when (<= Long/MIN_VALUE v Long/MAX_VALUE) (long v))
+    (number? v) (let [d (double v)] (when (< (Math/abs d) 9.0E18) (long d)))
     (string? v) (try (Long/parseLong (str/trim v)) (catch Exception _ nil))
     :else nil))
 

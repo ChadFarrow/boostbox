@@ -172,6 +172,7 @@ Configuration is handled via environment variables.
 | `BB_BASE_URL`     |    No    | `http://localhost:8080` | The public base URL of the service (e.g., `https://my-boostbox.com`). Used to construct response URLs.             |
 | `BB_ALLOWED_KEYS` |    No    | `v4v4me`                | Comma-separated list of shared API keys for `POST /boost` and `GET /boosts`, sent in the `X-Api-Key` header. Blank entries are ignored, so a blank value means no shared key. These keys never open any other route. Prefer `BB_APP_KEYS`. |
 | `BB_APP_KEYS`     |    No    | (empty)                 | One key per app, as a JSON list of `{"id","name","key_sha256","scopes"}`. Only the SHA-256 of each key is configured. See [App keys](#app-keys). |
+| `BB_ANNOUNCE_QUEUE_TOKEN` | No | (empty)               | The token the boost bot sends to `GET /v1/announce/queue`. Unset, that route answers 404. |
 | `BB_MAX_BODY`     |    No    | `102400`                | Maximum allowed size for request bodies in bytes (approximately 100KB by default).                                 |
 | `BB_BANNER_WORDMARK` |  No   | `Boostr_Bot`                | What the boost banner (`/og/boost.png`) signs itself with. The banner only ever appears on the bot's notes, so it carries the bot's name, not this host's. Set it to empty to fall back to the host in `BB_BASE_URL`. A banner URL carrying `by=` names its own account instead: a bot with a `BBN_CLIENT_NAME` of its own adds it. |
 | `BB_STORAGE`      |    No    | `FS`                    | The backend for storing metadata: `FS` (filesystem) or `S3`.                                                       |
@@ -189,7 +190,10 @@ touching the others, and the logs say which app stored each boost:
   reserved: it is how the logs name a key from `BB_ALLOWED_KEYS`.
 - `key_sha256`: the lower-case hex SHA-256 of the key. The key itself is never
   configured, so the variable gives nobody a usable key.
-- `scopes`: `store` opens `POST /boost` and `GET /boosts`.
+- `scopes`: `store` opens `POST /boost` and `GET /boosts`; `announce` opens
+  `POST /v1/announce`. A key from `BB_ALLOWED_KEYS` never opens `announce`.
+- `per_min`, `per_day` (optional): the app's announce limits, 30 and 1,000 by
+  default.
 
 An app sends its key as `X-Api-Key: <key>` or `Authorization: Bearer <key>`.
 `./scripts/app-key.sh <id> <scopes>` makes a key and prints its entry. To revoke
@@ -538,6 +542,29 @@ Stores boostagram metadata.
   - `400 Bad Request` - Invalid or missing required fields
   - `401 Unauthorized` - Missing or invalid key, or a key without the `store` scope
   - `413 Payload Too Large` - Request body exceeds `BB_MAX_BODY` limit
+
+### `POST /v1/announce`
+
+- **Purpose:** post a paid boost to Nostr as the boost bot, with no split in
+  the feed. The server stores the record (as `POST /boost` does) and queues it;
+  the bot pulls the queue and publishes the same note a split payment gets.
+- **Authentication:** `Authorization: Bearer <key>`, a key with the `announce`
+  scope. Server to server only: the route sends no CORS headers.
+- **Request body** (`Content-Type: application/json`, at most 8 KB), one of:
+  - the boostagram itself, as in TLV `7629169`, in bLIP-10 or BoostBox names.
+    Required: `action` `boost`, `uuid`, `value_msat_total` (at least 1,000), and
+    the feed's `podcast:guid` (`guid`, or `remote_feed_guid`). A feed `url`
+    must be https.
+  - `{"boost_id": "<id>"}` for a record your app stored with `POST /boost` in
+    the last 60 minutes (an LNURL boost), so one boost has one record. Its
+    `app_name` must be the key's app name.
+- **Responses:** `202` queued; `200` the same `uuid` again (the first answer);
+  `400` malformed, `422` well formed but not a boost to post (each names its
+  rules, never your values); `401`; `403` another app's record; `404`; `413`;
+  `429` a limit (`Retry-After`). Limits: per app (30 a minute, 1,000 a day),
+  5 a minute and 100 a day per sender, 60 an hour per show, and 20 wrong keys a
+  minute per caller (a right key is never refused by that last one).
+- Send only boosts that settled. Validation rules: see `boostbox.validate`.
 
 ### `GET /boost/{id}`
 
