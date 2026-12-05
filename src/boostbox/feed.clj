@@ -534,11 +534,19 @@
   [^String channel]
   (some-> (one-line channel "podcast:medium") str/lower-case))
 
+(defn feed-guid
+  "The channel's own `<podcast:guid>`, trimmed and lower-cased, or nil. From
+   the channel's markup only (channel-slice). This is what proves a feed is
+   the one a boost names: an announced boost's address is the app's word, and
+   the guid is the feed's (see nostrbot/vet-api-feed)."
+  [^String channel]
+  (some-> (one-line channel "podcast:guid") str/lower-case))
+
 ;; ~~~~~~~~~~~~~~~~~~~ Entry point ~~~~~~~~~~~~~~~~~~~
 
 (defn read-feed
   "{:npubs :art :fediverse :publisher-guid :recipients :generator :medium
-   :item-title :artist} for one feed document. Returns nil for anything
+   :item-title :artist :guid} for one feed document. Returns nil for anything
    unusable, so a caller has one thing to test rather than several."
   [^String xml item-guid]
   (try
@@ -563,10 +571,11 @@
             safely #(try (%) (catch Exception _ nil))
             kind (safely #(medium channel))
             title (safely #(item-title item))
-            made-by (safely #(artist item channel))]
+            made-by (safely #(artist item channel))
+            own-guid (safely #(feed-guid channel))]
         (when (or (seq npubs) art fediverse publisher recipients built-by
-                  kind title made-by)
+                  kind title made-by own-guid)
           {:npubs npubs :art art :fediverse fediverse :publisher-guid publisher
            :recipients recipients :generator built-by
-           :medium kind :item-title title :artist made-by})))
+           :medium kind :item-title title :artist made-by :guid own-guid})))
     (catch Exception _ nil)))

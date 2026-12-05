@@ -756,7 +756,7 @@
           "app_name" "Announce App" "app_version" "1.0" "sender_name" "Satoshi"
           "message" "Great show" "guid" "72d5e069-f907-5ee7-b0d7-45404f4f0aa5"
           "episode_guid" "https://example.com/ep/1" "podcast" "A Show" "episode" "One"
-          "ts" 754 "url" "https://example.com/feed.xml"}
+          "ts" 754 "url" "https://example.com/feed.xml" "feedID" 920666 "itemID" "1"}
          overrides))
 
 (defn- announce! [base-url headers body]
@@ -809,6 +809,7 @@
              (is (= "https://example.com/feed.xml" (get r "url")))
              (is (= announce-npub (get r "sender_npub")))
              (is (= 754 (get r "position")))
+             (is (= ["920666" "1"] [(get r "feedID") (get r "itemID")]) "for the note's app link")
              (is (nil? (get r "recipient_name")))))
          (testing "the queue mark is written and nothing is read as a boost"
            (is (some? (.get-object storage (bb/announced-key id))))
