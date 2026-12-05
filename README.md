@@ -426,7 +426,7 @@ re-read it:
 | `:no-boostagram`         | An ordinary payment: no TLV and no boost link. Only counted.                                                                         |
 | `:not-a-boost`           | A boostagram we read, for something we do not republish. The `:action` says which. A `stream` is only counted; anything else is logged. |
 | `:tlv-unreadable`        | TLV `7629169` was present and neither hex nor base64 yielded a JSON object.                                                          |
-| `:boost-link-unreadable` | The description named a boost link and it did not answer with a boost. The `:url` says which.                                        |
+| `:boost-link-unreadable` | The description named a boost link and it did not answer with a boost. The `:url` says which. For 10 minutes after the payment settled the bot reads it again at each poll (`:retrying true`), so a boost paid while tardbox redeploys is still published. |
 
 The last two are defects worth reporting. `scripts/nwc-inspect.sh` dumps what
 the wallet actually reports for recent payments, including each one's reason.
