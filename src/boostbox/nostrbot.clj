@@ -368,7 +368,8 @@
   120)
 
 (defn- seen-index [state]
-  (into {} (map (juxt #(get % "payment_hash") identity)) (get state "recent" [])))
+  (into {} (map (juxt #(get % "payment_hash") identity))
+        (concat (get state "recent" []) (get state "api_recent" []))))
 
 (defn- announced-as
   "The remembered payment that already stands for the same boost as this one,
@@ -406,12 +407,18 @@
                         (or (and group (= group (get % "group")))
                             (and k (not= api? other-api?) (= k (get % "boost_key")))))
                %))
-          (get state "recent" []))))
+          (concat (get state "recent" []) (get state "api_recent" [])))))
 
-(defn- remember [state entry]
+(defn- remember
+  "Add `entry` to the de-duplication index. Announced boosts (`api:` hashes)
+   have a list of their own: a poll reads the wallet's newest transaction
+   again every time, and only its entry here stops a second note, so API
+   entries must never push wallet entries out."
+  [state entry]
   (let [h (get entry "payment_hash")
-        recent (vec (remove #(= h (get % "payment_hash")) (get state "recent" [])))]
-    (assoc state "recent" (vec (take-last max-recent (conj recent entry))))))
+        k (if (ann/api-hash? h) "api_recent" "recent")
+        recent (vec (remove #(= h (get % "payment_hash")) (get state k [])))]
+    (assoc state k (vec (take-last max-recent (conj recent entry))))))
 
 ;; ~~~~~~~~~~~~~~~~~~~ BoostBox ~~~~~~~~~~~~~~~~~~~
 
@@ -1037,7 +1044,8 @@
               (let [{:keys [ok? results]} (relay/publish-to-relays! relays event)]
                 (when-not ok?
                   (throw (ex-info "no relay accepted the note"
-                                  {:payment-hash payment-hash :results results})))
+                                  {:payment-hash payment-hash :results results
+                                   :relays-refused? true})))
                 (u/log ::boost-published :payment-hash payment-hash
                        :boost-url (:url stored) :event-id (:id event) :source source)
                 ;; Persist the event_id right here rather than leaving it to the
@@ -1411,24 +1419,27 @@
    a boost that names only a remote feed (the song's album) keeps no address,
    since the app's would be the show's and nothing can check it.
 
-   Returns {:state :boostagram}, the boostagram with the checked address, or
-   {:skip :feed-not-verified}. Writes nothing to the memo."
+   Returns {:state :boostagram}, the boostagram with the checked address;
+   {:skip :feed-not-verified} when a feed was read and none is the one named;
+   or {:retry :feed-unreadable} when nothing could be read, which can pass (a
+   timeout, a host down). Writes nothing to the memo."
   [ctx state b]
   (let [host? (bg/valid-feed-guid? (:feed-guid b))
         guid (feed-guid-key (if host? (:feed-guid b) (:remote-feed-guid b)))
         item (if host? (:item-guid b) (:remote-item-guid b))
         sources [#(when host? (some-> (:url b) str str/trim not-empty))
                  #(get (get state "feeds" {}) guid)
-                 #(when (pi/configured? ctx) (:url (pi/feed-by-guid ctx guid)))]
-        verified (when (bg/valid-feed-guid? guid)
-                   (some (fn [source]
-                           (when-let [url (source)]
-                             (when (= guid (:guid (read-feed-at ctx url item)))
-                               url)))
-                         sources))]
-    (if verified
-      {:state state :boostagram (assoc b :url (when host? verified))}
-      {:skip :feed-not-verified})))
+                 #(when (pi/configured? ctx) (:url (pi/feed-by-guid ctx guid)))]]
+    (if-not (bg/valid-feed-guid? guid)
+      {:skip :feed-not-verified}
+      (loop [[source & more] sources read-any? false]
+        (if-not source
+          (if read-any? {:skip :feed-not-verified} {:retry :feed-unreadable})
+          (let [url (source)
+                ctxt (when url (read-feed-at ctx url item))]
+            (if (and ctxt (= guid (:guid ctxt)))
+              {:state state :boostagram (assoc b :url (when host? url))}
+              (recur more (or read-any? (some? ctxt))))))))))
 
 (defn- handled?
   "Published, or decided against: either way not to be read again."
@@ -1440,11 +1451,16 @@
   "Pull the announce queue and publish what it holds, oldest first, paced
    (ann/pace-wait). Returns the state.
 
-   As poll-once!: a publish that throws stops the pull and leaves the cursor
-   before that entry, so the next poll tries it again; entries already handled
-   are passed on the way back. A full hour stops the pull the same way."
+   Three outcomes besides a note. A definite no (a skip) is remembered and
+   never read again. A no that can pass -- a feed that could not be read, a
+   publish that threw for a reason of its own -- puts the entry in
+   `announce_retry` until it is `ann/retry-ms` old, and the cursor moves on,
+   so one bad entry never stalls the apps behind it. No relay accepting the
+   note is not the entry's fault: as in poll-once!, the pull stops with the
+   cursor before it. Each outcome is saved at once, so that stop loses none."
   [ctx]
-  (let [state0 (load-state (:state-io ctx))
+  (let [io (:state-io ctx)
+        state0 (load-state io)
         now (System/currentTimeMillis)
         cursor (get state0 "announce_cursor")
         [state cursor] (if (ann/ulid? cursor)
@@ -1454,62 +1470,88 @@
                          (let [c (ann/floor-ulid now)]
                            (u/log ::announce-first-pull :cursor c)
                            [(assoc state0 "announce_cursor" c) c]))
-        entries (read-announce-queue! ctx cursor)
+        fresh (read-announce-queue! ctx cursor)
+        ;; waiting entries first; an entry in both is read once
+        entries (->> (concat (vals (get state "announce_retry" {})) fresh)
+                     (filter #(ann/ulid? (get % "id")))
+                     (reduce (fn [m e] (assoc m (get e "id") e)) (sorted-map))
+                     vals)
+        counts (volatile! {})
+        tally! #(vswap! counts update % (fnil inc 0))
         advance (fn [s qid] (assoc s "announce_cursor" (ann/later-ulid qid (get s "announce_cursor"))))
-        skip (fn [s qid h reason]
-               (when (first-sighting! (str "announce:" (or h qid)))
-                 (u/log ::announce-skipped :queue-id qid :payment-hash h :reason reason))
-               (cond-> (advance s qid)
-                 h (remember {"payment_hash" h "skipped" (name reason) "source" "api"})))
-        counts (volatile! {})]
-    (let [state
-          (loop [state state [e & more] entries]
-            (if-not e
-              (do (save-state! (:state-io ctx) state) state)
-              (let [qid (get e "id")
-                    r (ann/entry->boost e)
-                    h (:payment-hash r)]
-                (cond
-                  (and h (handled? state h))
-                  (recur (advance state qid) more)
+        done (fn [s qid] (-> s (update "announce_retry" #(not-empty (dissoc % qid))) (advance qid)
+                             (#(if (get % "announce_retry") % (dissoc % "announce_retry")))))
+        decided (fn [s qid h reason]
+                  (when (first-sighting! (str "announce:" (or h qid)))
+                    (u/log ::announce-skipped :queue-id qid :payment-hash h :reason reason))
+                  (tally! reason)
+                  (cond-> (done s qid)
+                    h (remember {"payment_hash" h "skipped" (name reason) "source" "api"})))
+        later (fn [s e h reason]
+                (let [qid (get e "id")
+                      age (- now (long (ulid/ulid->timestamp qid)))
+                      waiting (get s "announce_retry" {})]
+                  (if (and (< age ann/retry-ms)
+                           (or (contains? waiting qid) (< (count waiting) ann/max-retries)))
+                    (do (when (first-sighting! (str "announce-retry:" qid))
+                          (u/log ::announce-retrying :queue-id qid :payment-hash h :reason reason))
+                        (tally! :retrying)
+                        (-> s (assoc-in ["announce_retry" qid] e) (advance qid)))
+                    (decided s qid h (if (< age ann/retry-ms) :retry-list-full reason)))))
+        saved (fn [s] (save-state! io s) s)
+        state
+        (loop [state state [e & more] entries]
+          (if-not e
+            (saved state)
+            (let [qid (get e "id")
+                  r (ann/entry->boost e)
+                  h (:payment-hash r)]
+              (cond
+                (and h (handled? state h))
+                (recur (done state qid) more)
 
-                  (:skip r)
-                  (do (vswap! counts update (:skip r) (fnil inc 0))
-                      (recur (skip state qid h (:skip r)) more))
+                (:skip r)
+                (recur (saved (decided state qid h (:skip r))) more)
 
-                  :else
-                  (let [wait (ann/pace-wait (get state "announce_sent" []) (System/currentTimeMillis))]
-                    (if (nil? wait)
-                      (do (u/log ::announce-paced :held-at qid :per-hour ann/max-per-hour)
-                          (save-state! (:state-io ctx) state)
-                          state)
-                      (let [vet (vet-api-feed ctx state (:boostagram r))]
-                        (if (:skip vet)
-                          (do (vswap! counts update (:skip vet) (fnil inc 0))
-                              (recur (skip state qid h (:skip vet)) more))
-                          (do
-                            (when (and (pos? wait) (not (:dry-run? ctx))) (pause! wait))
-                            (let [next-state (try
-                                               (publish-boost! ctx (:state vet) (assoc r :boostagram (:boostagram vet)))
-                                               (catch Exception ex
-                                                 (u/log ::announce-publish-failed :queue-id qid
-                                                        :payment-hash h :error (ex-message ex))
-                                                 ::failed))]
-                              (if (= ::failed next-state)
-                                ;; as poll-once!: what publish-boost! saved is
-                                ;; the truth, and the cursor is still before it
-                                (load-state (:state-io ctx))
-                                (let [published? (get (get (seen-index next-state) h) "event_id")]
-                                  (vswap! counts update (if published? :published :not-published) (fnil inc 0))
-                                  (recur (cond-> (advance next-state qid)
-                                           published? (update "announce_sent" ann/record-sent (System/currentTimeMillis))
-                                           ;; a dry run records no event_id; without
-                                           ;; this the lookback would log it again
-                                           (:dry-run? ctx) (remember {"payment_hash" h "skipped" "dry-run" "source" "api"}))
-                                         more)))))))))))))]
-      (u/log ::announce-poll :entries (count entries) :counts @counts
-             :cursor (get state "announce_cursor"))
-      state)))
+                :else
+                (let [wait (ann/pace-wait (get state "announce_sent" []) (System/currentTimeMillis))]
+                  (if (nil? wait)
+                    (do (u/log ::announce-paced :held-at qid :per-hour ann/max-per-hour)
+                        (saved state))
+                    (let [vet (try (vet-api-feed ctx state (:boostagram r))
+                                   (catch Exception ex
+                                     (u/log ::announce-vet-failed :queue-id qid :error (ex-message ex))
+                                     {:retry :vet-failed}))]
+                      (cond
+                        (:skip vet) (recur (saved (decided state qid h (:skip vet))) more)
+                        (:retry vet) (recur (saved (later state e h (:retry vet))) more)
+                        :else
+                        (do
+                          (when (and (pos? wait) (not (:dry-run? ctx))) (pause! wait))
+                          (let [outcome (try
+                                          ;; saved first: a throw reloads from disk
+                                          (publish-boost! ctx (saved (:state vet)) (assoc r :boostagram (:boostagram vet)))
+                                          (catch Exception ex
+                                            (u/log ::announce-publish-failed :queue-id qid
+                                                   :payment-hash h :error (ex-message ex))
+                                            (if (:relays-refused? (ex-data ex)) ::hold ::failed)))]
+                            (case outcome
+                              ;; what publish-boost! saved is the truth, and
+                              ;; the cursor is still before this entry
+                              ::hold (load-state io)
+                              ::failed (recur (saved (later (load-state io) e h :publish-failed)) more)
+                              (let [published? (get (get (seen-index outcome) h) "event_id")]
+                                (tally! (if published? :published :not-published))
+                                (recur (saved
+                                        (cond-> (done outcome qid)
+                                          published? (update "announce_sent" ann/record-sent (System/currentTimeMillis))
+                                          ;; a dry run records no event_id; without
+                                          ;; this the lookback would log it again
+                                          (:dry-run? ctx) (remember {"payment_hash" h "skipped" "dry-run" "source" "api"})))
+                                       more)))))))))))))]
+    (u/log ::announce-poll :entries (count entries) :counts @counts
+           :waiting (count (get state "announce_retry")) :cursor (get state "announce_cursor"))
+    state))
 
 ;; ~~~~~~~~~~~~~~~~~~~ Rewind ~~~~~~~~~~~~~~~~~~~
 

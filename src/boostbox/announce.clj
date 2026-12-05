@@ -37,6 +37,18 @@
 
 (def min-msat 1000)
 
+(def retry-ms
+  "How long an entry whose feed could not be read (a timeout, a host down),
+   or whose publish threw for a reason of its own, is tried again. Longer than
+   nostrbot's miss-ttl-ms, so a cached miss is read again at least twice."
+  (* 30 60 1000))
+
+(def max-retries
+  "Entries waiting in `announce_retry`, each kept whole in the state file."
+  100)
+
+(defn api-hash? [h] (and (string? h) (str/starts-with? h "api:")))
+
 (def ^:private ulid-re #"[0-9A-HJKMNP-TV-Z]{26}")
 
 (defn ulid? [s] (boolean (and (string? s) (re-matches ulid-re s))))

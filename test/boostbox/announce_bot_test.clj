@@ -67,7 +67,7 @@
     (is (nil? (get @a "feeds")) "never the feed memo")
     (is (= qid (get @a "announce_cursor")))
     (is (= 1 (count (get @a "announce_sent"))))
-    (is (= "api" (get (some #(when (= (str "api:" bid) (get % "payment_hash")) %) (get @a "recent")) "source")))
+    (is (= "api" (get (some #(when (= (str "api:" bid) (get % "payment_hash")) %) (get @a "api_recent")) "source")))
     (testing "the next pull reads it again and passes it"
       (is (empty? (:events (run! (ctx a) [(entry qid bid)] {show-url guid})))))))
 
@@ -77,7 +77,7 @@
       (let [a (fresh)
             {:keys [events]} (run! (ctx a) [(entry qid bid)] {show-url "0e2d5c79-0c1d-4ba1-9d3b-6e86a7f5e9a1"})]
         (is (empty? events))
-        (is (= "feed-not-verified" (get (first (get @a "recent")) "skipped")))
+        (is (= "feed-not-verified" (get (first (get @a "api_recent")) "skipped")))
         (is (= qid (get @a "announce_cursor")) "a skip moves the cursor")))
     (testing "the Podcast Index's address is used when the app's is wrong"
       (let [a (fresh)
@@ -114,7 +114,7 @@
       (is (= 1 @published))
       (let [{:keys [events]} (run! (ctx a) [(entry (bb/gen-ulid) (bb/gen-ulid) "group" " g-1")] {show-url guid})]
         (is (empty? events))
-        (is (some #(= "duplicate" (get % "skipped")) (get @a "recent"))))))
+        (is (some #(= "duplicate" (get % "skipped")) (get @a "api_recent"))))))
   (testing "the announced boost first: the split payment is the duplicate"
     (let [a (fresh)]
       (is (= 1 (count (:events (run! (ctx a) [(entry (bb/gen-ulid) (bb/gen-ulid))] {show-url guid})))))
@@ -169,7 +169,7 @@
         first-run (run! (ctx a :dry-run? true) [e] {show-url guid})]
     (is (empty? (:events first-run)))
     (is (zero? (:mastodon first-run)))
-    (is (= "dry-run" (get (some #(when (= (str "api:" bid) (get % "payment_hash")) %) (get @a "recent")) "skipped")))
+    (is (= "dry-run" (get (some #(when (= (str "api:" bid) (get % "payment_hash")) %) (get @a "api_recent")) "skipped")))
     (is (empty? (:reads (run! (ctx a :dry-run? true) [e] {show-url guid}))) "not read again")))
 
 (deftest the-queue-is-boostr-bots-alone
@@ -189,3 +189,49 @@
         {:keys [events]} (run! (ctx a) [old-entry] {show-url guid})]
     (is (empty? events) "nothing queued ten minutes before the bot took the queue")
     (is (ann/ulid? (get @a "announce_cursor")))))
+
+(deftest an-unreadable-feed-is-tried-again
+  (let [a (fresh)
+        q1 (bb/gen-ulid) b1 (bb/gen-ulid)
+        q2 (bb/gen-ulid) b2 (bb/gen-ulid)
+        entries [(entry q1 b1 "group" "g-a") (entry q2 b2 "group" "g-b" "feed_guid" "1f0e3c56-9a3b-4f0e-8b9c-2f3e4d5c6b7a"
+                                                    "url" "https://other.example/feed.xml")]
+        first-run (run! (ctx a) entries {"https://other.example/feed.xml" "1f0e3c56-9a3b-4f0e-8b9c-2f3e4d5c6b7a"})]
+    (is (= 1 (count (:events first-run))) "the entry behind it is not held up")
+    (is (= q2 (get @a "announce_cursor")) "the cursor moves on")
+    (is (contains? (get @a "announce_retry") q1) "it waits in the retry list")
+    (is (nil? (get (get (#'bot/seen-index @a) (str "api:" b1)) "skipped")) "and is not decided")
+    (testing "the feed answers on a later pull, after the queue stopped listing it"
+      (let [{:keys [events]} (run! (ctx a) [] {show-url guid})]
+        (is (= 1 (count events)))
+        (is (nil? (get @a "announce_retry")))))))
+
+(deftest an-unreadable-feed-is-given-up-after-half-an-hour
+  (let [a (fresh)
+        old (ann/floor-ulid (- (System/currentTimeMillis) ann/retry-ms 1000))
+        bid (bb/gen-ulid)
+        e (entry old bid)]
+    (swap! a assoc "announce_retry" {old e})
+    (let [{:keys [events]} (run! (ctx a) [] {})]
+      (is (empty? events))
+      (is (nil? (get @a "announce_retry")))
+      (is (= "feed-unreadable" (get (get (#'bot/seen-index @a) (str "api:" bid)) "skipped"))))))
+
+(deftest a-publish-that-throws-is-tried-again
+  (let [a (fresh)
+        q1 (bb/gen-ulid) b1 (bb/gen-ulid)
+        q2 (bb/gen-ulid) b2 (bb/gen-ulid)
+        entries [(entry q1 b1 "group" "g-a") (entry q2 b2 "group" "g-b")]
+        calls (atom 0)
+        events (atom [])
+        publish (fn [_ e]
+                  (when (= 1 (swap! calls inc)) (throw (RuntimeException. "boom")))
+                  (swap! events conj e)
+                  {:ok? true :results []})]
+    (run! (ctx a) entries {show-url guid} :publish publish)
+    (is (= 1 (count @events)) "the next entry still goes out")
+    (is (= q2 (get @a "announce_cursor")))
+    (is (contains? (get @a "announce_retry") q1))
+    (run! (ctx a) [] {show-url guid} :publish publish)
+    (is (= 2 (count @events)) "the failed one goes out on the next pull")
+    (is (nil? (get @a "announce_retry")))))
