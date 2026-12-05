@@ -1,0 +1,15 @@
+# Outbound HTTP: safefetch and the User-Agent
+
+Read before you edit `src/boostbox/safefetch.clj` or `version.clj`, or add an outbound HTTP request.
+
+Moved word for word from `CLAUDE.md` on 2026-12-05. An "above" or "below" here can name a paragraph that is now in another doc; the table in `CLAUDE.md` names every doc.
+
+**Outbound fetches to a URL we did not choose go through `boostbox.safefetch`, and it is a security boundary — read before touching it.** Three callers now: the boost-link `HEAD` (a URL from a payment description), the feed read (a URL from a boostagram), and the banner's artwork fetch (a URL from a query string). All three are attacker-controlled. Three separate things guard them, and they are not interchangeable:
+
+1. The **caller** decides a link's **shape** — `bg/boost-link` for a boost link: https only, and within `:boost-link-origins` when that is set. It is *not* the protection: the default is to accept any public https origin, because apps POST to whichever BoostBox they run and a podcaster adding this bot as a split cannot enumerate those in advance. An allowlist here would skip almost every real boost.
+2. `safefetch/public-addresses` decides the **destination** — resolves the host and refuses loopback, link-local, RFC1918, CGNAT, IPv6 ULA, multicast and reserved space. This is the check that matters.
+3. `safefetch/request-pinned!` opens the socket **to the address already checked**, rather than handing a hostname to an HTTP client that would resolve it a second time. That second lookup is the DNS-rebind window. SNI and endpoint identification stay on, so pinning the address does not weaken certificate validation.
+
+Redirects are refused (a public host answering 302 with a private address is the standard way around an address check), headers read under a byte cap, and a body **only** under an explicit one. A body over the cap is **refused, never truncated** — a half-read feed parses as a different feed, and its npubs become `p` tags. `fetch-pinned!` is the whole guarded GET in one call and answers `nil` for every failure, because none of the reasons change what a caller does next. A feed address is passed through `safefetch/escape-url` before any of this (`read-feed-at`, `remember-feed`): the Podcast Index returns MSP's headstarts.uk albums as `…/songs from the seaside/…`, with literal spaces, which `java.net.URI` refuses, so the feed read as missing and every Fountain boost on those albums was `:recipient-unnamed` until 2026-09-28. It only escapes; every check still runs on the result. Do not "simplify" any of this back to `http/get` on a URL — it looks like an over-complicated way to make one request, and every part of it is load-bearing.
+
+**One User-Agent (`boostbox.version`).** Every HTTP request — the Podcast Index, Mastodon, `safefetch` (feeds, boost links, banner art), `store-boost!` and the MSP ingest — sends `Boostr_Bot/<version> (+https://tardbox.com)`, the version read from `resources/boostbox/VERSION` (also the OpenAPI version). Relay WebSockets send none, on purpose. Raise the file's version with a release that changes behaviour.
