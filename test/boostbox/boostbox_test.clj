@@ -798,8 +798,8 @@
              (is (= announce-npub (get r "sender_npub")))
              (is (= 754 (get r "position")))
              (is (nil? (get r "recipient_name")))))
-         (testing "the queue file is written and is never read as a boost"
-           (is (some? (.get-object storage (bb/announce-queue-key id))))
+         (testing "the queue mark is written and nothing is read as a boost"
+           (is (some? (.get-object storage (bb/announced-key id))))
            (is (= [id] (map #(get % "id") (.list-all storage)))))
          (testing "the same uuid from the same app is the first answer again"
            (let [again (announce! base-url announce-key body)]
@@ -809,13 +809,16 @@
              (is (= 1 (count (.list-all storage))) "no second record")))
          (testing "the bot's queue returns it, with its record and app"
            (let [q (queue base-url)
-                 [e] (get-in q [:json "entries"])]
+                 [e :as entries] (get-in q [:json "entries"])]
              (is (= 200 (:status q)))
-             (is (= id (get e "id")))
+             (is (= 1 (count entries)))
+             (is (= id (get e "boost_id")))
+             (is (bb/valid-ulid? (get e "id")))
+             (is (= (str base-url "/boost/" id) (get e "url")))
              (is (= "announce-app" (get e "app")))
              (is (= "Announce App" (get e "app_name")) "the key list's name, for the note's app tag")
              (is (= "Great show" (get-in e ["record" "message"])))
-             (is (= [] (get-in (queue base-url (str "?after=" id)) [:json "entries"]))))))))))
+             (is (= [] (get-in (queue base-url (str "?after=" (get e "id"))) [:json "entries"]))))))))))
 
 (deftest announce-takes-only-an-announce-key
   (run-with-storage
@@ -871,6 +874,7 @@
 
 (deftest announce-a-record-already-stored
   (run-with-storage
+   ["FS" "S3"]
    (fn [{test-config :config}]
      (let [base-url (:base-url test-config)
            store! (fn [app-name]
@@ -892,7 +896,18 @@
        (is (= 404 (:status (announce! base-url announce-key {"boost_id" (bb/gen-ulid)}))))
        (is (= 400 (:status (announce! base-url announce-key {"boost_id" "nope"}))))
        (is (= 400 (:status (announce! base-url announce-key {"boost_id" mine "message" "x"}))))
-       (is (= [mine] (map #(get % "id") (get-in (queue base-url) [:json "entries"]))))))))
+       (is (= [mine] (map #(get % "boost_id") (get-in (queue base-url) [:json "entries"]))))
+       (testing "a stored record announced after a newer boost is still ahead of the cursor"
+         (let [older (store! "Announce App")
+               _ (Thread/sleep 5)
+               newer (announce! base-url announce-key (boostagram))
+               newer-qid (->> (get-in (queue base-url) [:json "entries"])
+                              (filter #(= (get-in newer [:json "id"]) (get % "boost_id")))
+                              first
+                              (#(get % "id")))]
+           (is (= 202 (:status (announce! base-url announce-key {"boost_id" older}))))
+           (is (= [older] (map #(get % "boost_id")
+                               (get-in (queue base-url (str "?after=" newer-qid)) [:json "entries"]))))))))))
 
 (deftest announce-routes-send-no-cors-headers
   (run-with-storage
@@ -907,6 +922,7 @@
 
 (deftest the-queue-is-the-bots-alone
   (run-with-storage
+   ["FS" "S3"]
    (fn [{test-config :config}]
      (let [base-url (:base-url test-config)]
        (is (= 401 (:status (queue base-url nil "wrong"))))
@@ -916,9 +932,13 @@
        (is (= 400 (:status (queue base-url "?limit=51"))))
        (testing "a limit holds, oldest first"
          (let [ids (vec (for [_ (range 3)]
-                          (get-in (announce! base-url announce-key (boostagram)) [:json "id"])))]
-           (is (= (take 2 ids) (map #(get % "id") (get-in (queue base-url "?limit=2") [:json "entries"]))))
-           (is (= [(last ids)] (map #(get % "id") (get-in (queue base-url (str "?after=" (second ids))) [:json "entries"]))))))))))
+                          (get-in (announce! base-url announce-key (boostagram)) [:json "id"])))
+               entries (get-in (queue base-url) [:json "entries"])]
+           (is (= ids (map #(get % "boost_id") entries)))
+           (is (= (take 2 ids) (map #(get % "boost_id") (get-in (queue base-url "?limit=2") [:json "entries"]))))
+           (is (= [(last ids)] (map #(get % "boost_id")
+                                    (get-in (queue base-url (str "?after=" (get (second entries) "id")))
+                                            [:json "entries"]))))))))))
 
 (deftest the-queue-is-off-without-a-token
   (let [handler (bb/announce-queue {:announce-queue-token "" :base-url "x"} nil)]
@@ -926,7 +946,54 @@
 
 (deftest a-queue-file-is-never-a-boost
   (is (not (bb/boost-key? (bb/announce-queue-key (bb/gen-ulid)))))
+  (is (not (bb/boost-key? (bb/announced-key (bb/gen-ulid)))))
   (is (str/ends-with? (bb/announce-queue-key (bb/gen-ulid)) ".req")))
+
+(defn- temp-dir []
+  (.toFile (java.nio.file.Files/createTempDirectory "bb-announce" (make-array java.nio.file.attribute.FileAttribute 0))))
+
+(defn- delete-tree [^java.io.File f]
+  (doseq [x (reverse (file-seq f))] (.delete ^java.io.File x)))
+
+(deftest the-announce-body-limit-is-8-kb
+  ;; The test server's global limit is 1 KB, so this calls the handler.
+  (let [dir (temp-dir)
+        handler (bb/announce-boost {:base-url "https://bb.example"} (bb/->LocalStorage (str dir))
+                                   (bb/page-cache 60000) (bb/announce-state))
+        call #(handler {::bb/app {:id "a" :name "Announce App" :scopes #{:announce}}
+                        ::bb/body-size %
+                        :body-params (boostagram)})]
+    (try
+      (is (= 202 (:status (call 8192))))
+      (is (= 413 (:status (call 8193))))
+      (finally (delete-tree dir)))))
+
+(deftest odd-numbers-are-refused-not-a-500
+  (run-with-storage
+   ["FS" "S3"]
+   (fn [{test-config :config}]
+     (let [base-url (:base-url test-config)]
+       (doseq [[field v] [["ts" "1e30"] ["ts" "123456789012345678901234567890"]
+                          ["position" "-1e30"] ["value_msat_total" "1e30"]
+                          ["value_msat_total" "123456789012345678901234567890"]
+                          ["app_version" "1.5"] ["guid" "12"] ["uuid" "7"] ["message" "true"]]]
+         (let [raw (str/replace (json/write-value-as-string (boostagram field "PLACEHOLDER"))
+                                "\"PLACEHOLDER\"" v)
+               r (announce! base-url announce-key raw)]
+           (is (contains? #{400 422} (:status r)) (str field " " v))))
+       (testing "value_msat is not read on announce (the total is the amount), so it only must not throw"
+         (let [raw (str/replace (json/write-value-as-string (boostagram "value_msat" "PLACEHOLDER"))
+                                "\"PLACEHOLDER\"" "123456789012345678901234567890")]
+           (is (= 202 (:status (announce! base-url announce-key raw))))))
+       (testing "the store route never answers 500 for them"
+         (doseq [v ["1e30" "123456789012345678901234567890"]]
+           (let [raw (str/replace (json/write-value-as-string
+                                   (assoc (minimal-boost-payload) :position "PLACEHOLDER"))
+                                  "\"PLACEHOLDER\"" v)
+                 r (http/post (str base-url "/boost")
+                              {:headers {"x-api-key" "test-key" "Content-Type" "application/json"}
+                               :body raw :throw false})]
+             (is (not= 500 (:status r)) v))))))))
 
 (deftest the-store-route-only-warns-about-new-rules
   (run-with-storage

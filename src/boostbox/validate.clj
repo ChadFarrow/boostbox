@@ -52,8 +52,10 @@
 
 (defn- first-present [m ks] (some #(present m %) ks))
 
-(defn- integer-value [v]
-  (when (and (integer? v) (not (instance? Boolean v))) (long v)))
+(defn- integer-value
+  "A long, or nil. Total: JSON can carry a 40-digit integer, and `long` throws."
+  [v]
+  (when (and (integer? v) (<= Long/MIN_VALUE v Long/MAX_VALUE)) (long v)))
 
 (defn- position-value
   "bLIP-10's `ts` is a number of seconds, and some apps send it as a string of
@@ -61,7 +63,8 @@
   [v]
   (cond
     (instance? Boolean v) nil
-    (number? v) (long v)
+    (integer? v) (integer-value v)
+    (number? v) (let [d (double v)] (when (< (Math/abs d) 9.0E18) (long d)))
     (and (string? v) (re-matches #"\s*\d{1,12}\s*" v)) (Long/parseLong (str/trim v))))
 
 (defn- valid-npub? [s]
@@ -94,6 +97,10 @@
      (when (< max-keys (count m)) [(fail :too-many-keys nil)])
      (for [[k v] m :when (or (map? v) (sequential? v))] (fail :not-flat k))
      (for [[k v] m :when (and (string? v) (control-char? k v))] (fail :control-character k))
+     (for [k (keys length-limits)
+           :let [v (present m k)]
+           :when (and (some? v) (not (string? v)) (not (map? v)) (not (sequential? v)))]
+       (fail :not-text k))
      (for [[k limit] length-limits
            :let [v (present m k)]
            :when (and (string? v) (< limit (count v)))]

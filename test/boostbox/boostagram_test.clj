@@ -934,3 +934,11 @@
     (is (= "Boost banner: 333 sats to Homegrown Hits — Homegrown Hits Episode 160 — Cats in the Hall by Strange Love"
            (bg/banner-alt-text b 333000 song)))
     (is (= (bg/banner-alt-text b 333000) (bg/banner-alt-text b 333000 nil)))))
+
+(deftest normalize-survives-numbers-a-long-cannot-hold
+  (let [b (bg/normalize {"ts" 1e30 "value_msat_total" (biginteger 1e30) "value_msat" -1e30
+                         "position" Double/MAX_VALUE})]
+    (is (nil? (:position b)))
+    (is (nil? (:value-msat-total b)))
+    (is (nil? (:value-msat b))))
+  (is (= 754 (:position (bg/normalize {"ts" 754.9})))))

@@ -106,3 +106,18 @@
 (deftest not-an-object
   (is (= [{:rule :not-an-object :field nil}] (v/check [1 2] :announce now)))
   (is (= [{:rule :not-an-object :field nil}] (v/check "x" :store now))))
+
+(deftest check-is-total
+  (let [fields ["action" "uuid" "group" "value_msat" "value_msat_total" "ts" "position" "timestamp"
+                "guid" "feed_guid" "remote_feed_guid" "episode_guid" "item_guid" "message" "podcast"
+                "episode" "app_name" "app_version" "sender_name" "sender_npub" "sender_id" "url"
+                "boost_link" "name" "feedID" "itemID"]
+        values [nil true false 0 -1 1.5 1e30 -1e30 (bigint 1e30) (biginteger 1e30)
+                Double/MAX_VALUE "" " " "x" "1e30" "99999999999999999999" {} []]]
+    (doseq [f fields value values route [:store :announce]]
+      (is (vector? (v/check {f value} route 0)) (str f " " (pr-str value))))))
+
+(deftest text-fields-must-be-text
+  (is (= [{:rule :not-text :field "app_version"}]
+         (v/check {"app_version" 1.5} :store 0)))
+  (is (= [] (v/check {"app_version" "1.5"} :store 0))))

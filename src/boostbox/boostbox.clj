@@ -1000,12 +1000,17 @@
                :app-name (some-> (:app_name boost) str (subs-max 100)))
         ;; Warn only: every record on tardbox passed these on 2026-12-04, so
         ;; an app that starts failing one is found here before any rule can
-        ;; refuse it. Rule and field names only, never the content.
-        (let [failures (validate/check (string-keys body-params) :store)]
-          (when (seq failures)
-            (u/log ::validation-warn :id id :key-id (:id (::app request))
-                   :app-name (some-> (:app_name boost) str (subs-max 100))
-                   :rules (validate/rule-names failures))))
+        ;; refuse it. Rule and field names only, never the content. Its own
+        ;; try: the boost is already stored, and a warning must never turn
+        ;; that into a 500.
+        (try
+          (let [failures (validate/check (string-keys body-params) :store)]
+            (when (seq failures)
+              (u/log ::validation-warn :id id :key-id (:id (::app request))
+                     :app-name (some-> (:app_name boost) str (subs-max 100))
+                     :rules (validate/rule-names failures))))
+          (catch Exception e
+            (u/log ::validation-error :id id :exception-class (.getName (class e)))))
         {:status 201
          :body {:id id
                 :url url
@@ -1115,15 +1120,23 @@
 ;; Nostr: the Boostr split's note, with no split. This process never signs; it
 ;; stores the record, as POST /boost does, and writes a queue entry the bot
 ;; pulls (GET /v1/announce/queue). Only an app key with the `announce` scope
-;; opens it -- never a BB_ALLOWED_KEYS key, which has been public.
+;; opens it -- never a BB_ALLOWED_KEYS key, which many apps share.
 
 (def announce-prefix "announce/")
 
 (defn announce-queue-key
-  "`announce/YYYY/MM/DD/<ULID>.req`. Not `.json`: boost-key? would read that
-   as a boost and draw it on the homepage."
-  [id]
-  (str announce-prefix (timestamp->prefix (ulid/ulid->timestamp id)) "/" id ".req"))
+  "`announce/YYYY/MM/DD/<ULID>.req`, named by a ULID minted when the entry is
+   written -- never by the record's own id, which can be an hour old (form B)
+   and would land behind the bot's cursor. Not `.json`: boost-key? would read
+   that as a boost and draw it on the homepage."
+  [queue-id]
+  (str announce-prefix (timestamp->prefix (ulid/ulid->timestamp queue-id)) "/" queue-id ".req"))
+
+(defn announced-key
+  "The mark that a record is queued, named by the record's id. Outside the day
+   folders, so the queue never lists it."
+  [boost-id]
+  (str announce-prefix "boost/" boost-id ".req"))
 
 (def announce-max-body
   "Bytes. The largest record stored by 2026-12-04 was 1,283."
@@ -1203,11 +1216,16 @@
 
 (defn- fold [s] (some-> s str str/trim str/lower-case not-empty))
 
-(defn- queue-entry-json
-  "What the bot learns from the key list: which app vouched, by id and by the
-   name Chad gave it. The note's `app` tag uses that name, not the body's."
-  [app]
-  (json/write-value-as-string {"app" (:id app) "app_name" (:name app)}))
+(defn- enqueue!
+  "Queue record `boost-id` for the bot, then mark it queued. The entry names
+   the app from the key list, by id and by the name Chad gave it: the note's
+   `app` tag uses that name, not the body's."
+  [storage app boost-id]
+  (let [queue-id (gen-ulid)]
+    (.put-object storage (announce-queue-key queue-id)
+                 (json/write-value-as-string {"boost_id" boost-id "app" (:id app) "app_name" (:name app)}))
+    (.put-object storage (announced-key boost-id) (json/write-value-as-string {"queue_id" queue-id}))
+    queue-id))
 
 (defn- announce-existing
   "Form B, {\"boost_id\": ...}: queue a record the app stored with POST /boost
@@ -1224,7 +1242,7 @@
       (< leg-window-ms (- now (ulid/ulid->timestamp id)))
       (assoc (refusal [{:rule :too-old :field "boost_id"}]) :status 422)
 
-      (.get-object storage (announce-queue-key id))
+      (.get-object storage (announced-key id))
       {:status 200 :body {:id id :url (str (:base-url cfg) "/boost/" id)
                           :announce {:status "duplicate"}}}
 
@@ -1254,8 +1272,7 @@
               (if-let [wait (rl/take! limits (announce-limits app record) now)]
                 (do (u/log ::announce-rate-limited :key-id (:id app)) (too-many wait))
                 (let [url (str (:base-url cfg) "/boost/" id)]
-                  (.put-object storage (announce-queue-key id)
-                               (queue-entry-json app))
+                  (enqueue! storage app id)
                   (u/log ::announce-accepted :id id :key-id (:id app) :form :boost-id)
                   {:status 202
                    :body {:id id :url url
@@ -1300,8 +1317,7 @@
                                 :desc (bolt11-desc "boost" url (get record "message"))}]
                     (try
                       (.store storage id record)
-                      (.put-object storage (announce-queue-key id)
-                                   (queue-entry-json app))
+                      (enqueue! storage app id)
                       (remember-retry! retries retry-key answer now)
                       (u/log ::announce-accepted :id id :key-id (:id app) :form :boostagram)
                       {:status 202 :body (assoc answer :announce {:status "queued"})}
@@ -1359,13 +1375,17 @@
                  (filter #(or (nil? after) (pos? (compare % after))))
                  sort
                  (take limit))]
-    (vec (for [id ids
-               :let [entry (some-> (.get-object storage (announce-queue-key id)) json/read-value)]]
-           {"id" id
-            "url" (str (:base-url cfg) "/boost/" id)
+    ;; An entry with no readable record is still listed, so the cursor passes it.
+    (vec (for [qid ids
+               :let [entry (some-> (.get-object storage (announce-queue-key qid)) json/read-value)
+                     boost-id (get entry "boost_id")
+                     boost-id (when (and (string? boost-id) (valid-ulid? boost-id)) boost-id)]]
+           {"id" qid
+            "boost_id" boost-id
+            "url" (some->> boost-id (str (:base-url cfg) "/boost/"))
             "app" (get entry "app")
             "app_name" (get entry "app_name")
-            "record" (try (.retrieve storage id) (catch Exception _ nil))}))))
+            "record" (when boost-id (try (.retrieve storage boost-id) (catch Exception _ nil)))}))))
 
 (defn announce-queue
   "The bot's pull. 404 until BB_ANNOUNCE_QUEUE_TOKEN is set."
