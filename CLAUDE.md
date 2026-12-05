@@ -230,7 +230,7 @@ Redirects are refused (a public host answering 302 with a private address is the
 
 ### Testing
 
-Tests use Kaocha with cloverage for code coverage. The `run-with-storage` helper runs integration tests against both FS and S3 backends. S3 tests require MinIO (started automatically by `./test.sh` or `scripts tests`). Set `BB_REAL_S3_IN_TEST=1` to enable real S3 tests.
+Tests use Kaocha with cloverage for code coverage. The `run-with-storage` helper runs integration tests against both FS and S3 backends. **In CI the S3 run is a real MinIO bucket shared by every test, while locally each test server gets a fresh mock:** a test that expects an empty store or queue passes locally and fails in CI (PR #59). Read only the records and queue entries the test made (`queued` pages the announce queue). S3 tests require MinIO (started automatically by `./test.sh` or `scripts tests`). Set `BB_REAL_S3_IN_TEST=1` to enable real S3 tests.
 
 Private functions are tested through their var (`#'bot/first-sighting!`), as `nostrbot_test` does throughout. mulog's `u/log` is a macro and cannot be stubbed with `with-redefs`, so a decision about *what to log* belongs in a plain predicate that a test can call — `narrate-skip?` is the pattern — rather than inline around the log call.
 

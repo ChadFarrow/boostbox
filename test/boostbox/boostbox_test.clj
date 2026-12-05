@@ -774,6 +774,18 @@
                         :throw false})]
     (assoc resp :json (try (json/read-value (:body resp)) (catch Exception _ nil)))))
 
+(defn- queued
+  "Every queue entry after `after` (nil: all), across pages. With real S3 the
+   bucket is shared by every test, so a test reads only its own entries."
+  [base-url & [after]]
+  (loop [after after acc []]
+    (let [page (get-in (queue base-url (str "?limit=50" (when after (str "&after=" after))))
+                       [:json "entries"])
+          acc (into acc page)]
+      (if (= 50 (count page)) (recur (get (last page) "id") acc) acc))))
+
+(defn- boost-ids [entries] (mapv #(get % "boost_id") entries))
+
 (deftest announce-stores-queues-and-answers-a-retry
   (run-with-storage
    ["FS" "S3"]
@@ -800,16 +812,20 @@
              (is (nil? (get r "recipient_name")))))
          (testing "the queue mark is written and nothing is read as a boost"
            (is (some? (.get-object storage (bb/announced-key id))))
-           (is (= [id] (map #(get % "id") (.list-all storage)))))
+           (is (= 1 (count (filter #(= id (get % "id")) (.list-all storage)))))
+           (is (every? #(contains? % "action") (.list-all storage))
+               "a queue file or a mark would list as a boost with no action"))
          (testing "the same uuid from the same app is the first answer again"
            (let [again (announce! base-url announce-key body)]
              (is (= 200 (:status again)))
              (is (= id (get-in again [:json "id"])))
              (is (= {"status" "duplicate"} (get-in again [:json "announce"])))
-             (is (= 1 (count (.list-all storage))) "no second record")))
+             (is (= 1 (count (filter #(= (get body "uuid") (get % "group")) (.list-all storage))))
+                 "no second record")))
          (testing "the bot's queue returns it, with its record and app"
            (let [q (queue base-url)
-                 [e :as entries] (get-in q [:json "entries"])]
+                 entries (filter #(= id (get % "boost_id")) (queued base-url))
+                 e (first entries)]
              (is (= 200 (:status q)))
              (is (= 1 (count entries)))
              (is (= id (get e "boost_id")))
@@ -818,7 +834,7 @@
              (is (= "announce-app" (get e "app")))
              (is (= "Announce App" (get e "app_name")) "the key list's name, for the note's app tag")
              (is (= "Great show" (get-in e ["record" "message"])))
-             (is (= [] (get-in (queue base-url (str "?after=" (get e "id"))) [:json "entries"]))))))))))
+             (is (not-any? #(= id (get % "boost_id")) (queued base-url (get e "id")))))))))))
 
 (deftest announce-takes-only-an-announce-key
   (run-with-storage
@@ -896,18 +912,19 @@
        (is (= 404 (:status (announce! base-url announce-key {"boost_id" (bb/gen-ulid)}))))
        (is (= 400 (:status (announce! base-url announce-key {"boost_id" "nope"}))))
        (is (= 400 (:status (announce! base-url announce-key {"boost_id" mine "message" "x"}))))
-       (is (= [mine] (map #(get % "boost_id") (get-in (queue base-url) [:json "entries"]))))
+       (let [ids (set (boost-ids (queued base-url)))]
+         (is (contains? ids mine))
+         (is (not (contains? ids theirs))))
        (testing "a stored record announced after a newer boost is still ahead of the cursor"
          (let [older (store! "Announce App")
                _ (Thread/sleep 5)
                newer (announce! base-url announce-key (boostagram))
-               newer-qid (->> (get-in (queue base-url) [:json "entries"])
+               newer-qid (->> (queued base-url)
                               (filter #(= (get-in newer [:json "id"]) (get % "boost_id")))
                               first
                               (#(get % "id")))]
            (is (= 202 (:status (announce! base-url announce-key {"boost_id" older}))))
-           (is (= [older] (map #(get % "boost_id")
-                               (get-in (queue base-url (str "?after=" newer-qid)) [:json "entries"]))))))))))
+           (is (some #{older} (boost-ids (queued base-url newer-qid))))))))))
 
 (deftest announce-routes-send-no-cors-headers
   (run-with-storage
@@ -931,14 +948,14 @@
        (is (= 400 (:status (queue base-url "?limit=0"))))
        (is (= 400 (:status (queue base-url "?limit=51"))))
        (testing "a limit holds, oldest first"
-         (let [ids (vec (for [_ (range 3)]
+         (let [start (get (last (queued base-url)) "id")
+               ids (vec (for [_ (range 3)]
                           (get-in (announce! base-url announce-key (boostagram)) [:json "id"])))
-               entries (get-in (queue base-url) [:json "entries"])]
-           (is (= ids (map #(get % "boost_id") entries)))
-           (is (= (take 2 ids) (map #(get % "boost_id") (get-in (queue base-url "?limit=2") [:json "entries"]))))
-           (is (= [(last ids)] (map #(get % "boost_id")
-                                    (get-in (queue base-url (str "?after=" (get (second entries) "id")))
-                                            [:json "entries"]))))))))))
+               entries (queued base-url start)
+               page #(get-in (queue base-url (str "?limit=2" (when % (str "&after=" %)))) [:json "entries"])]
+           (is (= ids (boost-ids entries)))
+           (is (= (take 2 ids) (boost-ids (page start))))
+           (is (= [(last ids)] (boost-ids (queued base-url (get (second entries) "id")))))))))))
 
 (deftest the-queue-is-off-without-a-token
   (let [handler (bb/announce-queue {:announce-queue-token "" :base-url "x"} nil)]
