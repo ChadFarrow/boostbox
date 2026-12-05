@@ -35,6 +35,8 @@
    (url -> its <podcast:guid>). Returns {:events :reads :mastodon}."
   [c entries feeds & {:keys [publish pi]}]
   (let [events (atom []) reads (atom []) masto (atom 0) waits (atom [])]
+    ;; each run is a later pull: the Podcast Index cache has expired
+    (reset! @#'bot/api-pi-urls {})
     (with-redefs-fn {#'bot/fetch-announce-queue! (fn [_ after] (filterv #(pos? (compare (get % "id") after)) entries))
                      #'bot/read-feed-at (fn [_ url _] (swap! reads conj url)
                                           (when-let [g (get feeds url)] {:guid g}))
@@ -235,3 +237,30 @@
     (run! (ctx a) [] {show-url guid} :publish publish)
     (is (= 2 (count @events)) "the failed one goes out on the next pull")
     (is (nil? (get @a "announce_retry")))))
+
+(deftest a-podcast-index-that-gives-no-address-is-asked-again
+  ;; it answers nil for a timeout as for a miss, so the app's wrong address
+  ;; is not yet a definite no
+  (let [a (fresh)
+        qid (bb/gen-ulid) bid (bb/gen-ulid)
+        pi-url "https://pi.example/feed.xml"
+        feeds {show-url "0e2d5c79-0c1d-4ba1-9d3b-6e86a7f5e9a1" pi-url guid}
+        c (ctx a :pi-key "k" :pi-secret "s")]
+    (is (empty? (:events (run! c [(entry qid bid)] feeds :pi (constantly nil)))))
+    (is (contains? (get @a "announce_retry") qid))
+    (is (= 1 (count (:events (run! c [] feeds :pi (fn [g] (when (= guid g) {:url pi-url})))))))
+    (is (nil? (get @a "announce_retry")))
+    (testing "given up as not verified, since a feed was read"
+      (let [a (fresh)
+            old (ann/floor-ulid (- (System/currentTimeMillis) ann/retry-ms 1000))
+            bid (bb/gen-ulid)]
+        (swap! a assoc "announce_retry" {old (entry old bid)})
+        (run! (ctx a :pi-key "k" :pi-secret "s") [] feeds :pi (constantly nil))
+        (is (= "feed-not-verified" (get (get (#'bot/seen-index @a) (str "api:" bid)) "skipped")))))))
+
+(deftest nothing-to-ask-is-a-definite-no
+  (let [a (fresh)
+        qid (bb/gen-ulid) bid (bb/gen-ulid)]
+    (run! (ctx a) [(entry qid bid "url" nil)] {})
+    (is (nil? (get @a "announce_retry")) "no address, no memo, no Podcast Index: nothing can answer later")
+    (is (= "feed-not-verified" (get (get (#'bot/seen-index @a) (str "api:" bid)) "skipped")))))

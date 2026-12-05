@@ -1411,6 +1411,12 @@
         (recur (get (peek page) "id") (inc pages) acc)
         acc))))
 
+(def ^:private api-pi-urls-size
+  "Feed guids whose address vet-api-feed has asked the Podcast Index for."
+  256)
+
+(defonce ^:private api-pi-urls (atom {}))
+
 (defn vet-api-feed
   "Rules 16 and 17 for an announced boost: its feed is real, and it is the one
    the guid names -- read from an address, the feed's own `<podcast:guid>`
@@ -1420,26 +1426,41 @@
    since the app's would be the show's and nothing can check it.
 
    Returns {:state :boostagram}, the boostagram with the checked address;
-   {:skip :feed-not-verified} when a feed was read and none is the one named;
-   or {:retry :feed-unreadable} when nothing could be read, which can pass (a
-   timeout, a host down). Writes nothing to the memo."
+   {:skip :feed-not-verified} when every source answered and none is the feed
+   named; else {:retry <reason>}, because a source that did not answer -- a
+   feed read that failed, a Podcast Index that gave no address (it answers nil
+   for a timeout and for a miss alike) -- may answer later. The reason is the
+   one the entry is given up with: :feed-not-verified when some feed was read,
+   :feed-unreadable when none was. The Podcast Index answer is cached per guid
+   (a miss for miss-ttl-ms), so a waiting entry does not ask it every pull.
+   Writes nothing to the memo."
   [ctx state b]
   (let [host? (bg/valid-feed-guid? (:feed-guid b))
         guid (feed-guid-key (if host? (:feed-guid b) (:remote-feed-guid b)))
         item (if host? (:item-guid b) (:remote-item-guid b))
         sources [#(when host? (some-> (:url b) str str/trim not-empty))
                  #(get (get state "feeds" {}) guid)
-                 #(when (pi/configured? ctx) (:url (pi/feed-by-guid ctx guid)))]]
+                 #(when (pi/configured? ctx)
+                    (or (memoized! api-pi-urls api-pi-urls-size guid
+                                   (fn [] (some-> (pi/feed-by-guid ctx guid) :url str str/trim not-empty)))
+                        ::no-answer))]]
     (if-not (bg/valid-feed-guid? guid)
       {:skip :feed-not-verified}
-      (loop [[source & more] sources read-any? false]
+      (loop [[source & more] sources read-any? false unknown? false]
         (if-not source
-          (if read-any? {:skip :feed-not-verified} {:retry :feed-unreadable})
-          (let [url (source)
-                ctxt (when url (read-feed-at ctx url item))]
-            (if (and ctxt (= guid (:guid ctxt)))
-              {:state state :boostagram (assoc b :url (when host? url))}
-              (recur more (or read-any? (some? ctxt))))))))))
+          (cond
+            unknown? {:retry (if read-any? :feed-not-verified :feed-unreadable)}
+            :else {:skip :feed-not-verified})
+          (let [url (source)]
+            (cond
+              (nil? url) (recur more read-any? unknown?)
+              (= ::no-answer url) (recur more read-any? true)
+              :else
+              (let [ctxt (read-feed-at ctx url item)]
+                (cond
+                  (and ctxt (= guid (:guid ctxt))) {:state state :boostagram (assoc b :url (when host? url))}
+                  ctxt (recur more true unknown?)
+                  :else (recur more read-any? true))))))))))
 
 (defn- handled?
   "Published, or decided against: either way not to be read again."

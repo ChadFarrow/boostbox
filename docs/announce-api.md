@@ -60,7 +60,7 @@ Retry on `5xx` and `429` with the same body: the `uuid` makes a retry safe.
 
 On tardbox, before the boost is queued: no control characters (a newline is allowed in `message`); lengths (`message` 1,000, titles 300, names 100, ids 256, URLs 2,048); a flat JSON object of at most 40 keys; text fields are strings; `value_msat` not above `value_msat_total`; `timestamp`, if sent, at most 24 hours ahead; a valid `sender_npub`; https URLs; feed guids that are UUIDs; `ts`/`position` from 0 to 1,000,000 seconds.
 
-In the bot, before the note: the feed must be real and the one its guid names. The bot reads your `url` (else the address it already knows, else the Podcast Index's) and checks that the feed's own `<podcast:guid>` equals the boost's. A boost whose feed cannot be found or does not match is not posted.
+In the bot, before the note: the feed must be real and the one its guid names. The bot reads your `url` (else the address it already knows, else the Podcast Index's) and checks that the feed's own `<podcast:guid>` equals the boost's. A boost whose feed does not match is not posted. A feed that cannot be read, or a Podcast Index that does not answer, is tried again for 30 minutes before the boost is dropped.
 
 ## 5. Rules for your app
 
