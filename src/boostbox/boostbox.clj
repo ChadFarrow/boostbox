@@ -1212,6 +1212,11 @@
                 (dissoc "recipient_name")
                 (assoc "announce" {"app" app-id}))
       (:url b) (assoc "url" (:url b))
+      ;; the Podcast Index ids, under bLIP-10's names so bg/normalize reads
+      ;; them back: the bot builds the note's app link from them, and
+      ;; ->boost-payload has no place for them
+      (:feed-id b) (assoc "feedID" (:feed-id b))
+      (:item-id b) (assoc "itemID" (:item-id b))
       message (assoc "message" message))))
 
 (defn- fold [s] (some-> s str str/trim str/lower-case not-empty))

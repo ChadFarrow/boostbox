@@ -28,7 +28,9 @@
             [boostbox.mastodon :as mastodon]
             [boostbox.relay :as relay]
             [boostbox.zaps :as zaps]
-            [boostbox.version :as version]))
+            [boostbox.version :as version]
+            [boostbox.announce :as ann]
+            [boostbox.ulid :as ulid]))
 
 (def default-relays
   "The same three the homepage's client-side npub resolver already uses, plus
@@ -146,6 +148,10 @@
      ;; rewind-cursor
       :rewind-to (some-> (bb/get-env "BBN_REWIND_TO" nil) str/trim not-empty Long/parseLong)
       :dry-run? (truthy? (bb/get-env "BBN_DRY_RUN" "false"))
+      ;; Pull tardbox's announce queue (POST /v1/announce) and publish it.
+      ;; Boostr only: check-announce! refuses it beside a recipient filter.
+      :announce-queue? (truthy? (bb/get-env "BBN_ANNOUNCE_QUEUE" "false"))
+      :announce-token (some-> (bb/get-env "BBN_ANNOUNCE_TOKEN" nil) str/trim not-empty)
       :state-key (bb/get-env "BBN_STATE_KEY" "nostrbot/state.json")
       ;; Mastodon: the second destination, and off entirely without both an
       ;; instance and a token. See boostbox.mastodon.
@@ -205,6 +211,23 @@
                          "BBN_FEED_LOOKUP is off, so nothing would ever be published. "
                          "Turn BBN_FEED_LOOKUP on, or clear BBN_PUBLISH_GENERATORS.")
                     {:publish-generators (vec (sort publish-generators))}))))
+
+(defn check-announce!
+  "The announce queue holds boosts for Boostr_Bot to sign. A bot with a
+   recipient filter (the msp-bot) signs as someone else and must never take
+   it; without a token there is nothing to pull; and rules 16 and 17 read the
+   feed, so they need BBN_FEED_LOOKUP."
+  [{:keys [announce-queue? announce-token recipient-names feed-lookup?]}]
+  (when announce-queue?
+    (when (seq recipient-names)
+      (throw (ex-info (str "BBN_ANNOUNCE_QUEUE is for Boostr_Bot alone, and this bot has "
+                           "BBN_RECIPIENT_NAMES: it signs for one recipient. Unset one.")
+                      {:recipient-names (vec (sort recipient-names))})))
+    (when-not announce-token
+      (throw (ex-info "BBN_ANNOUNCE_QUEUE needs BBN_ANNOUNCE_TOKEN (tardbox's BB_ANNOUNCE_QUEUE_TOKEN)." {})))
+    (when-not feed-lookup?
+      (throw (ex-info (str "BBN_ANNOUNCE_QUEUE checks that each announced feed is real by "
+                           "reading it, and BBN_FEED_LOOKUP is off.") {})))))
 
 (defn- state-io [{:keys [bb-cfg state-key]}]
   (case (:storage bb-cfg)
@@ -345,7 +368,8 @@
   120)
 
 (defn- seen-index [state]
-  (into {} (map (juxt #(get % "payment_hash") identity)) (get state "recent" [])))
+  (into {} (map (juxt #(get % "payment_hash") identity))
+        (concat (get state "recent" []) (get state "api_recent" []))))
 
 (defn- announced-as
   "The remembered payment that already stands for the same boost as this one,
@@ -361,10 +385,40 @@
              %)
           (get state "recent" []))))
 
-(defn- remember [state entry]
+(defn- group-key [g] (some-> g str str/trim not-empty str/lower-case))
+
+(defn- announced-across
+  "The remembered entry that already stands for this boost when one of the two
+   came through the announce queue, within `ann/group-window-sec`: the same
+   `group` (bLIP-10 `uuid`); or, for one split payment and one API entry, the
+   same bg/boost-key. One boost can reach the bot twice -- the app announces
+   it and a split pays this wallet -- and one app can announce a uuid twice
+   across a tardbox redeploy. Two API entries are one boost only by their
+   uuid: the boost key leaves the uuid out, and a listener's two equal boosts
+   are two notes. Split to split is announced-as's, with its own two minutes."
+  [state payment-hash api? group k settled-at]
+  (when settled-at
+    (some #(let [other-api? (= "api" (get % "source"))]
+             (when (and (not= payment-hash (get % "payment_hash"))
+                        (or api? other-api?)
+                        (number? (get % "settled_at"))
+                        (<= (Math/abs (- (long settled-at) (long (get % "settled_at"))))
+                            ann/group-window-sec)
+                        (or (and group (= group (get % "group")))
+                            (and k (not= api? other-api?) (= k (get % "boost_key")))))
+               %))
+          (concat (get state "recent" []) (get state "api_recent" [])))))
+
+(defn- remember
+  "Add `entry` to the de-duplication index. Announced boosts (`api:` hashes)
+   have a list of their own: a poll reads the wallet's newest transaction
+   again every time, and only its entry here stops a second note, so API
+   entries must never push wallet entries out."
+  [state entry]
   (let [h (get entry "payment_hash")
-        recent (vec (remove #(= h (get % "payment_hash")) (get state "recent" [])))]
-    (assoc state "recent" (vec (take-last max-recent (conj recent entry))))))
+        k (if (ann/api-hash? h) "api_recent" "recent")
+        recent (vec (remove #(= h (get % "payment_hash")) (get state k [])))]
+    (assoc state k (vec (take-last max-recent (conj recent entry))))))
 
 ;; ~~~~~~~~~~~~~~~~~~~ BoostBox ~~~~~~~~~~~~~~~~~~~
 
@@ -861,19 +915,30 @@
    remembered as a `duplicate` of the one already stored (bg/boost-key) and
    neither stored nor announced. It is still a payment, so it is forwarded."
   [{:keys [relays dry-run? min-sats] :as ctx} state
-   {:keys [payment-hash boostagram received-msat settled-at boost-url boost-id]}]
-  (let [;; one app's boost teaches the next one where this feed lives, and the
+   {:keys [payment-hash boostagram received-msat settled-at boost-url boost-id source key-boostagram]}]
+  (let [;; an announced boost (boostbox.announce): its feed address is the
+        ;; app's word, checked by vet-api-feed, and it never teaches the memo
+        api? (= :api source)
+        ;; one app's boost teaches the next one where this feed lives, and the
         ;; Podcast Index answers for a show no app has told us about
-        state (remember-feed state boostagram)
+        state (if api? state (remember-feed state boostagram))
         {state :state boostagram :boostagram pi-artwork :artwork pi-asked? :pi-asked?}
         (resolve-feed ctx state boostagram)
         seen (get (seen-index state) payment-hash)
-        k (bg/boost-key boostagram)
+        ;; the app's own app_name: an announced boost's note carries the key
+        ;; list's name, and the split payment of the same boost does not
+        k (bg/boost-key (or key-boostagram boostagram))
+        group (group-key (:group boostagram))
         ;; what this payment's entry carries once stored, so the boost's next
         ;; payment can find it
         keyed (fn [entry] (cond-> entry
-                            (and k settled-at) (assoc "boost_key" k "settled_at" settled-at)))
-        announced (announced-as state payment-hash k settled-at)
+                            (and k settled-at) (assoc "boost_key" k "settled_at" settled-at)
+                            (and group settled-at) (assoc "group" group "settled_at" settled-at)
+                            api? (assoc "source" "api")))
+        ;; split to split by the boost key; an API entry only by
+        ;; announced-across, which keeps two equal API boosts apart
+        announced (or (when-not api? (announced-as state payment-hash k settled-at))
+                      (announced-across state payment-hash api? group k settled-at))
         ;; value_msat_total is frequently absent -- Alby's parsed struct drops
         ;; it, and single-recipient splits never set it. Falling back to what
         ;; actually arrived is what ->boost-payload already does; without the
@@ -944,10 +1009,13 @@
                 ;; worked out once and shared by the note and the Mastodon
                 ;; post, so the two describe the same boost with the same
                 ;; amount and the same picture
-                announced-b (with-spent-total ctx boostagram
-                              {:received-msat received-msat
-                               :settled-at settled-at
-                               :payment-hash payment-hash})
+                ;; an announced boost's amount is what the app said it paid
+                announced-b (if api?
+                              boostagram
+                              (with-spent-total ctx boostagram
+                                {:received-msat received-msat
+                                 :settled-at settled-at
+                                 :payment-hash payment-hash}))
                 art (note-art ctx boostagram {:feed-ctx host :remote-ctx remote
                                               :fallback-art pi-artwork
                                               :pi-asked? pi-asked?})
@@ -968,16 +1036,18 @@
                                    :remote-ctx remote
                                    :publisher-guids publishers})]
             (if dry-run?
-              (do (u/log ::dry-run-note :boost-url (:url stored)
+              (do (u/log ::dry-run-note :boost-url (:url stored) :source source
                          :event (nostr/event->json event))
-                  (publish-mastodon! ctx announced-b mastodon-opts)
+                  ;; never for an announced boost: Chad's decision, 2026-12-04
+                  (when-not api? (publish-mastodon! ctx announced-b mastodon-opts))
                   state)
               (let [{:keys [ok? results]} (relay/publish-to-relays! relays event)]
                 (when-not ok?
                   (throw (ex-info "no relay accepted the note"
-                                  {:payment-hash payment-hash :results results})))
+                                  {:payment-hash payment-hash :results results
+                                   :relays-refused? true})))
                 (u/log ::boost-published :payment-hash payment-hash
-                       :boost-url (:url stored) :event-id (:id event))
+                       :boost-url (:url stored) :event-id (:id event) :source source)
                 ;; Persist the event_id right here rather than leaving it to the
                 ;; caller's end-of-loop save. If a *later* boost in the same window
                 ;; fails before its own save-state!, poll-once! reloads from disk to
@@ -993,8 +1063,8 @@
                       ;; Only after the event_id is saved: a slow or failing
                       ;; Mastodon post must not widen the window in which a
                       ;; crash would mint a second note. Never throws.
-                      status-id (publish-mastodon! ctx announced-b mastodon-opts)]
-                  (if-not (mastodon/configured? ctx)
+                      status-id (when-not api? (publish-mastodon! ctx announced-b mastodon-opts))]
+                  (if (or api? (not (mastodon/configured? ctx)))
                     state
                     (let [state (remember state
                                           (if status-id
@@ -1310,6 +1380,200 @@
         (forward-poll! ctx state @dropped)
         state))))
 
+;; ~~~~~~~~~~~~~~~~~~~ The announce queue ~~~~~~~~~~~~~~~~~~~
+;;
+;; POST /v1/announce on tardbox: an app that paid a boost asks for Boostr_Bot's
+;; note without a Boostr split. tardbox validated and stored it; this pulls the
+;; queue and publishes through publish-boost!, as a payment would be.
+
+(defn fetch-announce-queue!
+  "One page of tardbox's announce queue after the ULID `after`."
+  [{:keys [boostbox-url announce-token]} after]
+  (let [resp (http/get (str boostbox-url "/v1/announce/queue")
+                       {:query-params {"after" after "limit" (str ann/page-limit)}
+                        :headers {"authorization" (str "Bearer " announce-token)
+                                  "user-agent" version/user-agent}
+                        :timeout 15000
+                        :throw false})]
+    (if (= 200 (:status resp))
+      (vec (get (json/read-value (:body resp)) "entries"))
+      ;; never the body or the token
+      (throw (ex-info "the announce queue did not answer" {:status (:status resp)})))))
+
+(defn- read-announce-queue!
+  "Every entry from the cursor's lookback on, oldest first, up to
+   `ann/max-pages` pages."
+  [ctx cursor]
+  (loop [after (ann/pull-after cursor) pages 0 acc []]
+    (let [page (fetch-announce-queue! ctx after)
+          acc (into acc page)]
+      (if (and (= ann/page-limit (count page)) (< (inc pages) ann/max-pages))
+        (recur (get (peek page) "id") (inc pages) acc)
+        acc))))
+
+(def ^:private api-pi-urls-size
+  "Feed guids whose address vet-api-feed has asked the Podcast Index for."
+  256)
+
+(defonce ^:private api-pi-urls (atom {}))
+
+(defn vet-api-feed
+  "Rules 16 and 17 for an announced boost: its feed is real, and it is the one
+   the guid names -- read from an address, the feed's own `<podcast:guid>`
+   equals the boost's. Addresses are tried cheapest first: the app's, the
+   memo's, the Podcast Index's. The app's address is used only if it passes;
+   a boost that names only a remote feed (the song's album) keeps no address,
+   since the app's would be the show's and nothing can check it.
+
+   Returns {:state :boostagram}, the boostagram with the checked address;
+   {:skip :feed-not-verified} when every source answered and none is the feed
+   named; else {:retry <reason>}, because a source that did not answer -- a
+   feed read that failed, a Podcast Index that gave no address (it answers nil
+   for a timeout and for a miss alike) -- may answer later. The reason is the
+   one the entry is given up with: :feed-not-verified when some feed was read,
+   :feed-unreadable when none was. The Podcast Index answer is cached per guid
+   (a miss for miss-ttl-ms), so a waiting entry does not ask it every pull.
+   Writes nothing to the memo."
+  [ctx state b]
+  (let [host? (bg/valid-feed-guid? (:feed-guid b))
+        guid (feed-guid-key (if host? (:feed-guid b) (:remote-feed-guid b)))
+        item (if host? (:item-guid b) (:remote-item-guid b))
+        sources [#(when host? (some-> (:url b) str str/trim not-empty))
+                 #(get (get state "feeds" {}) guid)
+                 #(when (pi/configured? ctx)
+                    (or (memoized! api-pi-urls api-pi-urls-size guid
+                                   (fn [] (some-> (pi/feed-by-guid ctx guid) :url str str/trim not-empty)))
+                        ::no-answer))]]
+    (if-not (bg/valid-feed-guid? guid)
+      {:skip :feed-not-verified}
+      (loop [[source & more] sources read-any? false unknown? false]
+        (if-not source
+          (cond
+            unknown? {:retry (if read-any? :feed-not-verified :feed-unreadable)}
+            :else {:skip :feed-not-verified})
+          (let [url (source)]
+            (cond
+              (nil? url) (recur more read-any? unknown?)
+              (= ::no-answer url) (recur more read-any? true)
+              :else
+              (let [ctxt (read-feed-at ctx url item)]
+                (cond
+                  (and ctxt (= guid (:guid ctxt))) {:state state :boostagram (assoc b :url (when host? url))}
+                  ctxt (recur more true unknown?)
+                  :else (recur more read-any? true))))))))))
+
+(defn- handled?
+  "Published, or decided against: either way not to be read again."
+  [state h]
+  (let [e (get (seen-index state) h)]
+    (boolean (or (get e "event_id") (get e "skipped")))))
+
+(defn announce-poll!
+  "Pull the announce queue and publish what it holds, oldest first, paced
+   (ann/pace-wait). Returns the state.
+
+   Three outcomes besides a note. A definite no (a skip) is remembered and
+   never read again. A no that can pass -- a feed that could not be read, a
+   publish that threw for a reason of its own -- puts the entry in
+   `announce_retry` until it is `ann/retry-ms` old, and the cursor moves on,
+   so one bad entry never stalls the apps behind it. No relay accepting the
+   note is not the entry's fault: as in poll-once!, the pull stops with the
+   cursor before it. Each outcome is saved at once, so that stop loses none."
+  [ctx]
+  (let [io (:state-io ctx)
+        state0 (load-state io)
+        now (System/currentTimeMillis)
+        cursor (get state0 "announce_cursor")
+        [state cursor] (if (ann/ulid? cursor)
+                         [state0 cursor]
+                         ;; the first pull starts now, less the lookback:
+                         ;; nothing queued earlier is posted
+                         (let [c (ann/floor-ulid now)]
+                           (u/log ::announce-first-pull :cursor c)
+                           [(assoc state0 "announce_cursor" c) c]))
+        fresh (read-announce-queue! ctx cursor)
+        ;; waiting entries first; an entry in both is read once
+        entries (->> (concat (vals (get state "announce_retry" {})) fresh)
+                     (filter #(ann/ulid? (get % "id")))
+                     (reduce (fn [m e] (assoc m (get e "id") e)) (sorted-map))
+                     vals)
+        counts (volatile! {})
+        tally! #(vswap! counts update % (fnil inc 0))
+        advance (fn [s qid] (assoc s "announce_cursor" (ann/later-ulid qid (get s "announce_cursor"))))
+        done (fn [s qid] (-> s (update "announce_retry" #(not-empty (dissoc % qid))) (advance qid)
+                             (#(if (get % "announce_retry") % (dissoc % "announce_retry")))))
+        decided (fn [s qid h reason]
+                  (when (first-sighting! (str "announce:" (or h qid)))
+                    (u/log ::announce-skipped :queue-id qid :payment-hash h :reason reason))
+                  (tally! reason)
+                  (cond-> (done s qid)
+                    h (remember {"payment_hash" h "skipped" (name reason) "source" "api"})))
+        later (fn [s e h reason]
+                (let [qid (get e "id")
+                      age (- now (long (ulid/ulid->timestamp qid)))
+                      waiting (get s "announce_retry" {})]
+                  (if (and (< age ann/retry-ms)
+                           (or (contains? waiting qid) (< (count waiting) ann/max-retries)))
+                    (do (when (first-sighting! (str "announce-retry:" qid))
+                          (u/log ::announce-retrying :queue-id qid :payment-hash h :reason reason))
+                        (tally! :retrying)
+                        (-> s (assoc-in ["announce_retry" qid] e) (advance qid)))
+                    (decided s qid h (if (< age ann/retry-ms) :retry-list-full reason)))))
+        saved (fn [s] (save-state! io s) s)
+        state
+        (loop [state state [e & more] entries]
+          (if-not e
+            (saved state)
+            (let [qid (get e "id")
+                  r (ann/entry->boost e)
+                  h (:payment-hash r)]
+              (cond
+                (and h (handled? state h))
+                (recur (done state qid) more)
+
+                (:skip r)
+                (recur (saved (decided state qid h (:skip r))) more)
+
+                :else
+                (let [wait (ann/pace-wait (get state "announce_sent" []) (System/currentTimeMillis))]
+                  (if (nil? wait)
+                    (do (u/log ::announce-paced :held-at qid :per-hour ann/max-per-hour)
+                        (saved state))
+                    (let [vet (try (vet-api-feed ctx state (:boostagram r))
+                                   (catch Exception ex
+                                     (u/log ::announce-vet-failed :queue-id qid :error (ex-message ex))
+                                     {:retry :vet-failed}))]
+                      (cond
+                        (:skip vet) (recur (saved (decided state qid h (:skip vet))) more)
+                        (:retry vet) (recur (saved (later state e h (:retry vet))) more)
+                        :else
+                        (do
+                          (when (and (pos? wait) (not (:dry-run? ctx))) (pause! wait))
+                          (let [outcome (try
+                                          ;; saved first: a throw reloads from disk
+                                          (publish-boost! ctx (saved (:state vet)) (assoc r :boostagram (:boostagram vet)))
+                                          (catch Exception ex
+                                            (u/log ::announce-publish-failed :queue-id qid
+                                                   :payment-hash h :error (ex-message ex))
+                                            (if (:relays-refused? (ex-data ex)) ::hold ::failed)))]
+                            (case outcome
+                              ;; what publish-boost! saved is the truth, and
+                              ;; the cursor is still before this entry
+                              ::hold (load-state io)
+                              ::failed (recur (saved (later (load-state io) e h :publish-failed)) more)
+                              (let [published? (get (get (seen-index outcome) h) "event_id")]
+                                (tally! (if published? :published :not-published))
+                                (recur (saved
+                                        (cond-> (done outcome qid)
+                                          published? (update "announce_sent" ann/record-sent (System/currentTimeMillis))
+                                          ;; a dry run records no event_id; without
+                                          ;; this the lookback would log it again
+                                          (:dry-run? ctx) (remember {"payment_hash" h "skipped" "dry-run" "source" "api"})))
+                                       more)))))))))))))]
+    (u/log ::announce-poll :entries (count entries) :counts @counts
+           :waiting (count (get state "announce_retry")) :cursor (get state "announce_cursor"))
+    state))
+
 ;; ~~~~~~~~~~~~~~~~~~~ Rewind ~~~~~~~~~~~~~~~~~~~
 
 (def max-rewind-sec
@@ -1375,6 +1639,7 @@
   (let [cfg (config)
         _ (check-state-durability! cfg)
         _ (check-publish-generators! cfg)
+        _ (check-announce! cfg)
         logger (u/start-publisher! {:type :console
                                     :pretty? (= "DEV" (:env (:bb-cfg cfg)))})
         ctx (assoc cfg :state-io (state-io cfg))]
@@ -1392,6 +1657,7 @@
            ;; a music show's album carries no address, so without the index
            ;; only the memo can find it -- and with it its generator
            :podcast-index (pi/configured? cfg)
+           :announce-queue (:announce-queue? cfg)
            :dry-run (:dry-run? cfg))
     ;; check-state-durability! let this through, so someone asserted the
     ;; filesystem is a mounted volume. Say so once at startup: if it is not,
@@ -1432,6 +1698,13 @@
                   (nwc/subscribe-notifications! session)
                   (loop []
                     (poll-once! ctx session)
+                    ;; its own try: a queue that cannot be read must never
+                    ;; cost the wallet's session
+                    (when (:announce-queue? ctx)
+                      (try (announce-poll! ctx)
+                           (catch Exception e
+                             (u/log ::announce-poll-failed :error (ex-message e)
+                                    :status (:status (ex-data e))))))
                     ;; returns as soon as a payment lands, else after the interval
                     (nwc/next-payment-received session (:poll-interval-ms ctx))
                     (recur))

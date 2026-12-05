@@ -27,9 +27,12 @@
          (zipmap ["sender_name" "recipient_name" "name" "app_name" "app_version"] (repeat 100))
          (zipmap ["item_guid" "episode_guid" "remote_item_guid" "sender_id" "group" "uuid"]
                  (repeat 256))
+         ;; the Podcast Index ids: digits, as a number or a string
+         (zipmap ["feedID" "itemID"] (repeat 32))
          (zipmap ["url" "boost_link"] (repeat 2048))))
 
 (def ^:private url-fields ["url" "boost_link"])
+(def ^:private pod-index-ids #{"feedID" "itemID"})
 (def ^:private feed-guid-fields ["feed_guid" "guid" "remote_feed_guid"])
 
 (def max-future-ms
@@ -99,7 +102,8 @@
      (for [[k v] m :when (and (string? v) (control-char? k v))] (fail :control-character k))
      (for [k (keys length-limits)
            :let [v (present m k)]
-           :when (and (some? v) (not (string? v)) (not (map? v)) (not (sequential? v)))]
+           :when (and (some? v) (not (string? v)) (not (map? v)) (not (sequential? v))
+                      (not (and (pod-index-ids k) (integer? v))))]
        (fail :not-text k))
      (for [[k limit] length-limits
            :let [v (present m k)]

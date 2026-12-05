@@ -332,6 +332,8 @@ volume to the bot's service, point `BB_FS_ROOT_PATH` at it and set
 | `BBN_PI_TIMEOUT_MS`     |    No    | `8000`                                                     | How long to wait on that lookup. A failure is silent: the note publishes with no picture.        |
 | `BBN_BACKFILL_SEC`      |    No    | `0`                                                        | On the *first* run only, how far back to reach. `0` starts from now instead of replaying history. |
 | `BBN_DRY_RUN`           |    No    | `false`                                                    | Build and log events without publishing. Use this for the first run.                              |
+| `BBN_ANNOUNCE_QUEUE` | No | `false` | Pull tardbox's announce queue (`POST /v1/announce`) and publish it. Boostr_Bot only: refused beside `BBN_RECIPIENT_NAMES`, without `BBN_ANNOUNCE_TOKEN`, or with `BBN_FEED_LOOKUP` off. See [docs/announce-api.md](docs/announce-api.md). |
+| `BBN_ANNOUNCE_TOKEN` | With the queue | *(unset)* | tardbox's `BB_ANNOUNCE_QUEUE_TOKEN`. |
 | `BBN_STATE_KEY`         |    No    | `nostrbot/state.json`                                      | Storage key for the cursor and de-duplication state.                                              |
 | `BBN_MASTODON_URL`      |    No    | —                                                          | Mastodon instance to post to, e.g. `https://podcastindex.social`. Absent, nothing is posted.      |
 | `BBN_MASTODON_TOKEN`    |    No    | —                                                          | Access token for the bot's account, scoped `write:statuses` and `write:media`. Both this and the URL must be set or neither does anything. Never logged. |
@@ -564,7 +566,7 @@ Stores boostagram metadata.
   `429` a limit (`Retry-After`). Limits: per app (30 a minute, 1,000 a day),
   5 a minute and 100 a day per sender, 60 an hour per show, and 20 wrong keys a
   minute per caller (a right key is never refused by that last one).
-- Send only boosts that settled. Validation rules: see `boostbox.validate`.
+- Send only boosts that settled. The developer doc, with every rule: [docs/announce-api.md](docs/announce-api.md). `scripts/announce-test.sh send --feed-guid <uuid> --feed-url <url>` sends one test boost; `scripts/announce-test.sh queue` lists the queue. Both read the secret with echo off.
 
 ### `GET /boost/{id}`
 

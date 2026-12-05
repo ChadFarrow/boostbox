@@ -121,3 +121,8 @@
   (is (= [{:rule :not-text :field "app_version"}]
          (v/check {"app_version" 1.5} :store 0)))
   (is (= [] (v/check {"app_version" "1.5"} :store 0))))
+
+(deftest pod-index-ids-are-a-number-or-text
+  (is (= [] (v/check {"feedID" 920666 "itemID" "1"} :store 0)))
+  (is (= [{:rule :not-text :field "feedID"}] (v/check {"feedID" 1.5} :store 0)))
+  (is (= [{:rule :too-long :field "itemID"}] (v/check {"itemID" (apply str (repeat 33 "1"))} :store 0))))

@@ -1769,3 +1769,21 @@
         "the attached picture is drawn from the same song")
     (is (str/ends-with? (first (:media-ids (first @posts))) "— Cats in the Hall by Strange Love")
         "and its alt text says it")))
+
+(deftest announced-boosts-never-push-out-a-wallet-entry
+  ;; a poll reads its newest transaction again every time; only that
+  ;; payment's remembered event_id stops a second note
+  (let [a (atom {"cursor" nil "recent" []})
+        stored (atom 0)
+        published (atom 0)]
+    (with-redefs [nwc/list-transactions! (fn [_ _] [::tx1])
+                  nwc/transaction->boost {::tx1 (boost "h1" 100)}
+                  bot/store-boost! (fn [_ _] (swap! stored inc) {:id "01K9" :url "https://tardbox.com/boost/01K9"})
+                  relay/publish-to-relays! (fn [_ _] (swap! published inc) {:ok? true :results []})]
+      (bot/poll-once! (ctx a) ::session)
+      (is (= [1 1] [@stored @published]))
+      (swap! a (fn [s] (reduce #(#'bot/remember %1 {"payment_hash" (str "api:" %2) "skipped" "dry-run" "source" "api"})
+                               s (range 600))))
+      (bot/poll-once! (ctx a) ::session)
+      (is (= [1 1] [@stored @published]) "the same payment is not stored or published again")
+      (is (= 500 (count (get @a "api_recent")))))))

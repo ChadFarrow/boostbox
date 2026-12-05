@@ -5,6 +5,8 @@
 #   ./scripts/bot-local.sh            # prompts for the NWC string
 #   ./scripts/bot-local.sh nwc.txt    # or reads it from a file
 #   HOURS=6 ./scripts/bot-local.sh    # reach further back (default 1 hour)
+#   ANNOUNCE=1 ./scripts/bot-local.sh # also read tardbox's announce queue
+#                                     # (asks for BB_ANNOUNCE_QUEUE_TOKEN, hidden)
 #
 # Safe to run while the deployed bot is up:
 #
@@ -69,6 +71,22 @@ fi
 	echo "no connection string given" >&2
 	exit 1
 }
+
+if [ -n "${ANNOUNCE:-}" ]; then
+	[ -t 0 ] || {
+		echo "ANNOUNCE=1 needs a terminal: the queue token is read with echo off" >&2
+		exit 1
+	}
+	printf 'Paste the announce queue token (input hidden): '
+	read -rs BBN_ANNOUNCE_TOKEN || true
+	printf '\n\n'
+	[ -n "$BBN_ANNOUNCE_TOKEN" ] || {
+		echo "no queue token given" >&2
+		exit 1
+	}
+	# reads the queue only (GET); the first pull starts two minutes back
+	export BBN_ANNOUNCE_QUEUE=1 BBN_ANNOUNCE_TOKEN
+fi
 
 echo "reaching back ${HOURS}h; state in $STATE; nothing will be published"
 echo "ctrl-c to stop"

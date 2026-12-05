@@ -432,3 +432,16 @@
     (is (= "Band \uD83C\uDFB8" (:artist f))))
   (is (= "a\uD83C\uDFB5b" (feed/decode-xml-text "a&#x1F3B5;b")))
   (is (= "\u00e9" (feed/decode-xml-text "&#233;"))))
+
+(deftest a-feed-names-its-own-guid
+  (let [xml (str "<rss><channel><title>Show</title>"
+                 "<podcast:guid> 72D5E069-F907-5EE7-B0D7-45404F4F0AA5 </podcast:guid>"
+                 "<podcast:podroll><podcast:remoteItem feedGuid=\"0e2d5c79-0c1d-4ba1-9d3b-6e86a7f5e9a1\"/></podcast:podroll>"
+                 "<item><guid>e1</guid><podcast:guid>0e2d5c79-0c1d-4ba1-9d3b-6e86a7f5e9a1</podcast:guid></item>"
+                 "</channel></rss>")]
+    (is (= "72d5e069-f907-5ee7-b0d7-45404f4f0aa5" (:guid (feed/read-feed xml nil))))
+    (testing "an item's is not the feed's"
+      (is (nil? (:guid (feed/read-feed (str "<rss><channel><title>x</title><item><guid>e1</guid>"
+                                            "<podcast:guid>0e2d5c79-0c1d-4ba1-9d3b-6e86a7f5e9a1</podcast:guid>"
+                                            "</item></channel></rss>")
+                                       nil)))))))
