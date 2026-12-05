@@ -25,6 +25,8 @@
             [boostbox.images :as images]
             [boostbox.banner :as banner]
             [boostbox.boostagram :as bg]
+            [boostbox.appkeys :as appkeys]
+            [boostbox.version :as version]
             [clojure.string :as str]
             [malli.core :as m]
             [malli.util :as mu]))
@@ -70,9 +72,12 @@
         port' (get-env "BB_PORT" "8080")
         port (Integer/parseInt port')
         base-url (get-env "BB_BASE_URL" (str "http://localhost:" port))
-        allowed-keys (into #{} (map str/trim (-> (get-env "BB_ALLOWED_KEYS" "v4v4me")
-                                                 (str/split #","))))
-        _ (assert (seq allowed-keys) "must specify at least one key in BB_ALLOWED_KEYS (comma separated)")
+        ;; The old shared list: `store` only, logged as key id "legacy". Unset
+        ;; still means upstream's default; set but blank means no shared key.
+        allowed-keys (appkeys/legacy-keys (get-env "BB_ALLOWED_KEYS" "v4v4me"))
+        ;; One key per app, by hash, with scopes. Never stops the boot: the
+        ;; errors are logged by -main, which starts the logger.
+        {app-keys :entries app-key-errors :errors} (appkeys/parse (get-env "BB_APP_KEYS" ""))
         max-body-size (Long/parseLong (get-env "BB_MAX_BODY" "102400"))
         ;; What the boost banner signs itself with. The banner is served by
         ;; this app but only ever appears on the bot's notes, so it carries the
@@ -83,7 +88,8 @@
         banner-wordmark (get-env "BB_BANNER_WORDMARK" bg/default-client-name)
         base-config {:env env :storage storage :port port :base-url base-url
                      :banner-wordmark banner-wordmark
-                     :allowed-keys allowed-keys :max-body-size max-body-size}
+                     :allowed-keys allowed-keys :max-body-size max-body-size
+                     :app-keys app-keys :app-key-errors app-key-errors}
         storage-config (case storage
                          "FS" {:root-path (get-env "BB_FS_ROOT_PATH" "boosts")}
                          "S3" {:endpoint (parse-s3-endpoint (get-env "BB_S3_ENDPOINT"))
@@ -899,6 +905,9 @@
 
 ;; ~~~~~~~~~~~~~~~~~~~ POST View ~~~~~~~~~~~~~~~~~~~
 
+(defn- subs-max [^String s n]
+  (if (< n (count s)) (subs s 0 n) s))
+
 (defn bolt11-desc [action url message]
   (if-let [s (seq message)]
     (let [s-len (count s)
@@ -929,6 +938,10 @@
           desc (bolt11-desc (:action boost) url (:message boost))]
       (try
         (.store storage id boost)
+        ;; Which key stored it. Read before the shared key is removed: every
+        ;; app still on it shows here as "legacy", with the name it sends.
+        (u/log ::boost-stored :id id :key-id (:id (::app request))
+               :app-name (some-> (:app_name boost) str (subs-max 100)))
         {:status 201
          :body {:id id
                 :url url
@@ -949,13 +962,30 @@
        :body boosts})))
 
 ;; ~~~~~~~~~~~~~~~~~~~ HTTP Server ~~~~~~~~~~~~~~~~~~~
-(defn auth-middleware [allowed-keys]
-  (fn [handler]
-    (fn [request]
-      (if (allowed-keys (get-in request [:headers :x-api-key]))
-        (handler request)
-        {:status 401
-         :body {:error :unauthorized}}))))
+(defn presented-keys
+  "The keys a request carries, in the order they are tried: `X-Api-Key`, then
+   `Authorization: Bearer`."
+  [request]
+  (let [headers (:headers request)
+        bearer (some->> (get headers "authorization")
+                        (re-matches #"(?i)bearer\s+(\S+)\s*")
+                        second)]
+    (remove str/blank? [(get headers "x-api-key") bearer])))
+
+(defn auth-middleware
+  "401 unless one of the request's keys holds `scope` (`boostbox.appkeys`).
+   The app the key belongs to goes on the request as ::app. Each header is
+   checked on its own, so a scope is never put together from two keys."
+  [cfg scope]
+  (let [entries (vec (:app-keys cfg))
+        legacy (set (:allowed-keys cfg))]
+    (fn [handler]
+      (fn [request]
+        (if-let [app (some #(appkeys/authenticate entries legacy % scope)
+                           (presented-keys request))]
+          (handler (assoc request ::app app))
+          {:status 401
+           :body {:error :unauthorized}})))))
 
 ;; ~~~~~~~~~~~~~~~~~~~ Boost banner ~~~~~~~~~~~~~~~~~~~
 
@@ -1036,7 +1066,7 @@
    ["/openapi.json" {:get {:no-doc true :handler (swagger/create-swagger-handler)
                            :swagger {:info {:title "BoostBox API"
                                             :description "simple API to store boost metadata"
-                                            :version "0.1.0"}
+                                            :version version/version}
                                      :tags [{:name "boosts" :description "boost api"}
                                             {:name "admin" :description "admin api"}]
                                      :securityDefinitions {"auth" {:type :apiKey
@@ -1049,13 +1079,13 @@
                      :responses {200 {:body [:map [:status [:enum :ok]]]}}}}]
    ["/boosts" {:get {:handler (list-boosts cfg storage)
                      :tags #{"boosts"}
-                     :middleware [(auth-middleware (:allowed-keys cfg))]
+                     :middleware [(auth-middleware cfg :store)]
                      :summary "List all boosts"
                      :swagger {:security [{"auth" []}]}
                      :responses {200 {:body [:vector :map]}}}}]
    ["/boost" {:post {:handler (add-boost cfg storage pages)
                      :tags #{"boosts"}
-                     :middleware [(auth-middleware (:allowed-keys cfg))]
+                     :middleware [(auth-middleware cfg :store)]
                      :summary "Store boost metadata"
                      :swagger {:security [{"auth" []}]}
                      :parameters {:body BoostMetadata}
@@ -1220,7 +1250,15 @@
                                  (Thread/sleep 500)
                                  (logger)
                                  (Thread/sleep 500))))
-    (u/log ::app-starting-up :app "BoostBox")
+    (u/log ::app-starting-up :app "BoostBox" :version version/version)
+    ;; ids and positions only: an entry may hold a key pasted in the wrong field
+    (u/log ::app-keys-loaded :ids (mapv :id (:app-keys cfg))
+           :legacy-keys (count (:allowed-keys cfg)))
+    (doseq [{:keys [index reason]} (:app-key-errors cfg)]
+      (u/log ::app-keys-invalid :index index :reason reason))
+    (when (and (empty? (:allowed-keys cfg))
+               (not-any? #(contains? (:scopes %) :store) (:app-keys cfg)))
+      (u/log ::no-store-keys))
     {:srv srv :logger logger :config cfg :storage storage}))
 
 (defn stop [state]

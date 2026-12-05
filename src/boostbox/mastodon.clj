@@ -24,13 +24,14 @@
   (:require [clojure.string :as str]
             [babashka.http-client :as http]
             [jsonista.core :as json]
-            [com.brunobonacci.mulog :as u]))
+            [com.brunobonacci.mulog :as u]
+            [boostbox.version :as version]))
 
 (def user-agent
   "Identifies the bot to the instance. Admins read user agents when deciding
    whether an automated account is behaving, so it names the application and
    where to complain about it."
-  "Boostr_Bot/1.0 (+https://tardbox.com)")
+  version/user-agent)
 
 (def media-poll-interval-ms 1000)
 

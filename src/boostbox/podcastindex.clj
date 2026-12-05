@@ -20,7 +20,8 @@
   (:require [clojure.string :as str]
             [babashka.http-client :as http]
             [jsonista.core :as json]
-            [com.brunobonacci.mulog :as u])
+            [com.brunobonacci.mulog :as u]
+            [boostbox.version :as version])
   (:import (java.net URLEncoder)
            (java.nio.charset StandardCharsets)
            (java.security MessageDigest)))
@@ -31,7 +32,7 @@
   "The Podcast Index rejects generic user agents with a 403 whose body talks
    about user agents, not about credentials -- which reads exactly like an auth
    failure if you are not looking closely. It must identify this application."
-  "Boostr_Bot/1.0 (+https://tardbox.com)")
+  version/user-agent)
 
 (def ^:private uuid-re
   #"(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")

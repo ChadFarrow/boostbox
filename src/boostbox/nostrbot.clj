@@ -27,7 +27,8 @@
             [boostbox.banner :as banner]
             [boostbox.mastodon :as mastodon]
             [boostbox.relay :as relay]
-            [boostbox.zaps :as zaps]))
+            [boostbox.zaps :as zaps]
+            [boostbox.version :as version]))
 
 (def default-relays
   "The same three the homepage's client-side npub resolver already uses, plus
@@ -372,7 +373,8 @@
   [{:keys [boostbox-url boostbox-api-key]} payload]
   (let [resp (http/post (str boostbox-url "/boost")
                         {:headers {"x-api-key" boostbox-api-key
-                                   "content-type" "application/json"}
+                                   "content-type" "application/json"
+                                   "user-agent" version/user-agent}
                          :body (json/write-value-as-string payload)
                          :throw false})]
     (if (= 201 (:status resp))
@@ -541,7 +543,9 @@
 
             b (skip {:skip :not-a-boost :action (:action b) :url url})
 
-            :else (skip {:skip :boost-link-unreadable :url url})))
+            ;; the settle time decides whether poll-once! reads it again
+            :else (skip {:skip :boost-link-unreadable :url url
+                         :settled-at (let [t (get tx "settled_at")] (when (number? t) (long t)))})))
         (skip result)))))
 
 (def skip-reasons
@@ -1150,6 +1154,26 @@
       (save-state! (:state-io ctx) state))
     state))
 
+(def link-retry-sec
+  "How long a payment whose boost link would not read is read again.
+
+   A boost link points at tardbox, and every tardbox deploy is about two
+   minutes of 502s: the service has a volume, so Railway stops the old
+   container before it starts the new one. An LNURL boost paid in that window
+   was skipped for good as :boost-link-unreadable. So for this long after the
+   payment settled, poll-once! holds the cursor before it and the next poll
+   reads it again; past it, the payment is skipped as before, and
+   BBN_REWIND_TO is the way back. Ten minutes covers a deploy several times
+   over and costs one HEAD a poll for a link that is really gone."
+  600)
+
+(defn- retry-link?
+  "Whether this skipped transaction is a boost link worth reading again."
+  [r now-sec]
+  (and (= :boost-link-unreadable (:skip r))
+       (number? (:settled-at r))
+       (< (- now-sec (long (:settled-at r))) link-retry-sec)))
+
 (defn poll-once!
   "Fetch transactions since the cursor and publish any new boosts.
 
@@ -1216,6 +1240,14 @@
         boosts (->> results (filter publishable?) (sort-by #(or (:settled-at %) 0)))
         forward-only (count (remove publishable? (filter :boostagram results)))
         skipped (frequencies (keep :skip results))
+        ;; A recent boost link that would not read holds the cursor just before
+        ;; it, so the next poll reads it again (link-retry-sec). Everything
+        ;; after it is still published now; the de-duplication index catches
+        ;; those on the way back through.
+        now-sec (quot (System/currentTimeMillis) 1000)
+        hold-at (some->> results (filter #(retry-link? % now-sec)) (map :settled-at) seq
+                         (reduce min))
+        cap-cursor (fn [c] (if hold-at (min (long c) (dec (long hold-at))) c))
         high-water (reduce max 0 (keep tx-settled-at txs))
         forwardable? #(and (:boostagram %) (bg/boost? (:boostagram %) (:forward-actions ctx)))
         ;; Every forwardable payment is queued in the state that moves the cursor
@@ -1232,11 +1264,13 @@
       (u/log ::transaction-skipped
              :payment-hash (:payment-hash r)
              :reason (:skip r)
+             :retrying (retry-link? r now-sec)
              :action (:action r)
              :url (:url r)
              :recipient-address (:recipient-address r)))
     (u/log ::poll :transactions (count txs) :boosts (count boosts)
-           :forward-only forward-only :skipped skipped :cursor cursor)
+           :forward-only forward-only :skipped skipped :cursor cursor
+           :held-at hold-at)
     ;; A payment that is forwarded but never published (a stream, with the default
     ;; actions) goes into the state the loop starts from, so its first save --
     ;; inside publish-boost!, or at the end -- persists it with the cursor.
@@ -1245,9 +1279,10 @@
                                                  (sort-by #(or (:settled-at %) 0))))
                        [b & more] boosts]
                   (if-not b
-                    (let [state (cond-> state
-                                  (> high-water (or (get state "cursor") 0))
-                                  (assoc "cursor" high-water))]
+                    (let [c (cap-cursor high-water)
+                          state (cond-> state
+                                  (> c (or (get state "cursor") 0))
+                                  (assoc "cursor" c))]
                       (save-state! (:state-io ctx) state)
                       state)
                     (let [next-state (try
@@ -1269,7 +1304,7 @@
                         ;; now. A boost whose note failed never gets here, so the
                         ;; chart never holds a boost the bot may still fail on.
                         (recur (cond-> (enqueue next-state [b])
-                                 (:settled-at b) (assoc "cursor" (:settled-at b)))
+                                 (:settled-at b) (assoc "cursor" (cap-cursor (:settled-at b))))
                                more)))))]
       (if forwarding?
         (forward-poll! ctx state @dropped)

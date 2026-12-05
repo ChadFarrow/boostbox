@@ -454,6 +454,39 @@
         (is (contains? bot/skip-reasons (:skip (bot/tx->boost! (ctx (atom {})) tx)))
             (pr-str tx))))))
 
+(deftest an-unreadable-boost-link-is-read-again-for-ten-minutes
+  ;; a tardbox deploy is two minutes of 502s; a boost paid in it used to be lost
+  (let [now (quot (System/currentTimeMillis) 1000)
+        recent (assoc link-tx "settled_at" (- now 30))
+        later (boost "h2" (- now 10))
+        a (atom {"cursor" (- now 100) "recent" []})
+        link-up? (atom false)
+        published (atom [])]
+    (with-redefs [nwc/list-transactions! (fn [_ _] [recent ::later])
+                  nwc/transaction->boost (fn [tx _] (when (= ::later tx) later))
+                  bot/fetch-boost-metadata! (fn [_] (when @link-up? linked-metadata))
+                  bot/store-boost! (fn [_ _] {:id "01K9" :url "https://tardbox.com/boost/01K9"})
+                  relay/publish-to-relays! (fn [_ e] (swap! published conj e) {:ok? true :results []})]
+      (bot/poll-once! (ctx a) ::session)
+      (is (= 1 (count @published)) "a later boost is not held up by the unreadable link")
+      (is (= (- now 31) (get @a "cursor"))
+          "the cursor stays just before the unreadable link, so the next poll reads it again")
+      (reset! link-up? true)
+      (bot/poll-once! (ctx a) ::session)
+      (is (= 2 (count @published)) "once tardbox answers, the boost is published")
+      (is (some #(= ["r" "https://tardbox.com/boost/01LINKED"] %) (:tags (second @published))))
+      (is (= (- now 10) (get @a "cursor")) "and the cursor moves on")
+      (bot/poll-once! (ctx a) ::session)
+      (is (= 2 (count @published)) "the boost re-read on the way through is not published twice")))
+  (testing "past ten minutes the payment is skipped, as before"
+    (let [now (quot (System/currentTimeMillis) 1000)
+          old (assoc link-tx "settled_at" (- now 601))
+          a (atom {"cursor" (- now 700) "recent" []})]
+      (with-redefs [nwc/list-transactions! (fn [_ _] [old])
+                    bot/fetch-boost-metadata! (fn [_] nil)]
+        (bot/poll-once! (ctx a) ::session)
+        (is (= (- now 601) (get @a "cursor")))))))
+
 (deftest a-boost-link-honours-the-recipient-and-action-filters
   (let [msp (ctx (atom {}) :actions #{"boost" "auto"} :recipient-names #{"msp 2.0"})]
     (testing "a linked boost to another recipient is that recipient's"
