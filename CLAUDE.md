@@ -210,6 +210,8 @@ Redirects are refused (a public host answering 302 with a private address is the
 
 **Configuration:** All via environment variables (see README for full table). Key vars: `ENV`, `BB_PORT`, `BB_BASE_URL`, `BB_STORAGE`, `BB_ALLOWED_KEYS`.
 
+**`v4v4me` is not Chad's key.** It is the default `BB_ALLOWED_KEYS` of the upstream `noblepayne/boostbox` this repo forks, and the key in the README's examples (upstream text). tardbox runs Chad's own key: on 2026-12-04 its `BB_ALLOWED_KEYS` held exactly one key, and its hash matched Chad's key and not `v4v4me`. So a request with `v4v4me` gets `401` from tardbox. The apps that store boosts on tardbox (BoostMeBitch, StableKraft, the two bots and others) carry Chad's key in their own `BOOSTBOX_API_KEY` or `BBN_BOOSTBOX_API_KEY`. BoostMeBitch's and StableKraft's proxy routes fall back to `v4v4me` only when that variable is unset, which against tardbox means a `401` and an LNURL payment with no descriptor. Never write `v4v4me` down as tardbox's key, and never print the real one: compare by hash.
+
 ### Testing
 
 Tests use Kaocha with cloverage for code coverage. The `run-with-storage` helper runs integration tests against both FS and S3 backends. S3 tests require MinIO (started automatically by `./test.sh` or `scripts tests`). Set `BB_REAL_S3_IN_TEST=1` to enable real S3 tests.
