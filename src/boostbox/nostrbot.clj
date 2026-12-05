@@ -27,7 +27,8 @@
             [boostbox.banner :as banner]
             [boostbox.mastodon :as mastodon]
             [boostbox.relay :as relay]
-            [boostbox.zaps :as zaps]))
+            [boostbox.zaps :as zaps]
+            [boostbox.version :as version]))
 
 (def default-relays
   "The same three the homepage's client-side npub resolver already uses, plus
@@ -372,7 +373,8 @@
   [{:keys [boostbox-url boostbox-api-key]} payload]
   (let [resp (http/post (str boostbox-url "/boost")
                         {:headers {"x-api-key" boostbox-api-key
-                                   "content-type" "application/json"}
+                                   "content-type" "application/json"
+                                   "user-agent" version/user-agent}
                          :body (json/write-value-as-string payload)
                          :throw false})]
     (if (= 201 (:status resp))

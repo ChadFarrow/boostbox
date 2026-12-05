@@ -170,10 +170,34 @@ Configuration is handled via environment variables.
 | `ENV`             |    No    | `DEV`                   | The runtime environment: `DEV`, `STAGING`, or `PROD`.                                                              |
 | `BB_PORT`         |    No    | `8080`                  | The port the webserver will listen on.                                                                             |
 | `BB_BASE_URL`     |    No    | `http://localhost:8080` | The public base URL of the service (e.g., `https://my-boostbox.com`). Used to construct response URLs.             |
-| `BB_ALLOWED_KEYS` |    No    | `v4v4me`                | Comma-separated list of API keys clients must provide in the `X-Api-Key` header to use the `POST /boost` endpoint. |
+| `BB_ALLOWED_KEYS` |    No    | `v4v4me`                | Comma-separated list of shared API keys for `POST /boost` and `GET /boosts`, sent in the `X-Api-Key` header. Blank entries are ignored, so a blank value means no shared key. These keys never open any other route. Prefer `BB_APP_KEYS`. |
+| `BB_APP_KEYS`     |    No    | (empty)                 | One key per app, as a JSON list of `{"id","name","key_sha256","scopes"}`. Only the SHA-256 of each key is configured. See [App keys](#app-keys). |
 | `BB_MAX_BODY`     |    No    | `102400`                | Maximum allowed size for request bodies in bytes (approximately 100KB by default).                                 |
 | `BB_BANNER_WORDMARK` |  No   | `Boostr_Bot`                | What the boost banner (`/og/boost.png`) signs itself with. The banner only ever appears on the bot's notes, so it carries the bot's name, not this host's. Set it to empty to fall back to the host in `BB_BASE_URL`. A banner URL carrying `by=` names its own account instead: a bot with a `BBN_CLIENT_NAME` of its own adds it. |
 | `BB_STORAGE`      |    No    | `FS`                    | The backend for storing metadata: `FS` (filesystem) or `S3`.                                                       |
+
+### App keys
+
+`BB_APP_KEYS` gives each app its own key, so one app can be revoked without
+touching the others, and the logs say which app stored each boost:
+
+```json
+[{"id":"my-app","name":"My App","key_sha256":"<64 hex>","scopes":["store"]}]
+```
+
+- `id`: lower-case letters, digits and `-`, at most 32 characters. `legacy` is
+  reserved: it is how the logs name a key from `BB_ALLOWED_KEYS`.
+- `key_sha256`: the lower-case hex SHA-256 of the key. The key itself is never
+  configured, so the variable gives nobody a usable key.
+- `scopes`: `store` opens `POST /boost` and `GET /boosts`.
+
+An app sends its key as `X-Api-Key: <key>` or `Authorization: Bearer <key>`.
+`./scripts/app-key.sh <id> <scopes>` makes a key and prints its entry. To revoke
+a key, remove its entry. A bad entry never stops the server: it is dropped, and
+`app-keys-invalid` logs its position and the reason, never its content.
+
+Each stored boost logs `boost-stored` with the key's `id` and the `app_name`
+the app sent, so the apps that still use a shared key show up as `legacy`.
 
 ### Filesystem Storage Configuration
 
@@ -489,7 +513,7 @@ passed through verbatim, case intact.
 
 Stores boostagram metadata.
 
-- **Authentication:** Requires an API key in the `X-Api-Key` header (default: `v4v4me`).
+- **Authentication:** Requires an API key with the `store` scope, in the `X-Api-Key` header or as `Authorization: Bearer <key>` (see [App keys](#app-keys); the upstream default shared key is `v4v4me`).
 
 - **Request Body:** A JSON object with the following **required** fields:
   - `action` (enum: `boost` or `stream`)
@@ -512,7 +536,7 @@ Stores boostagram metadata.
 
 - **Error Responses:**
   - `400 Bad Request` - Invalid or missing required fields
-  - `401 Unauthorized` - Missing or invalid `X-Api-Key` header
+  - `401 Unauthorized` - Missing or invalid key, or a key without the `store` scope
   - `413 Payload Too Large` - Request body exceeds `BB_MAX_BODY` limit
 
 ### `GET /boost/{id}`

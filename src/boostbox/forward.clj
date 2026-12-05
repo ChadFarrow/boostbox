@@ -7,6 +7,7 @@
    Record building and queue bookkeeping are pure; `send!` is the one network call.
    MSP ignores a record it already holds, so every send here is safe to repeat."
   (:require [babashka.http-client :as http]
+            [boostbox.version :as version]
             [clojure.string :as str]
             [jsonista.core :as json]))
 
@@ -162,7 +163,8 @@
   [{:keys [forward-url forward-token]} records]
   (try
     (let [resp (http/post forward-url {:headers {"authorization" (str "Bearer " forward-token)
-                                                 "content-type" "application/json"}
+                                                 "content-type" "application/json"
+                                                 "user-agent" version/user-agent}
                                        :body (json/write-value-as-string (vec records))
                                        ;; past MSP's 60 s function limit, so a slow
                                        ;; ingest is not mistaken for a failed one

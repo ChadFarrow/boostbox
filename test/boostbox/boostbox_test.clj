@@ -2,6 +2,7 @@
   (:require [clojure.test :refer [deftest testing is]]
             [boostbox.boostbox :as bb]
             [boostbox.banner :as banner]
+            [boostbox.appkeys :as appkeys]
             [boostbox.images :as images]
             [boostbox.ulid :as ulid]
             [dev.onionpancakes.chassis.core :as html]
@@ -74,6 +75,10 @@
                 :port port
                 :base-url (str "http://localhost:" port)
                 :allowed-keys #{"test-key"}
+                :app-keys [{:id "store-app" :name "Store App" :scopes #{:store}
+                            :key-sha256 (appkeys/sha256-hex "store-app-key")}
+                           {:id "announce-app" :name "Announce App" :scopes #{:announce}
+                            :key-sha256 (appkeys/sha256-hex "announce-app-key")}]
                 :max-body-size 1024  ;; <-- Set to 1KB for reliable 413 testing
                 :root-path (.getAbsolutePath tmp-dir)
                 :access-key "s3accesskey"
@@ -430,6 +435,37 @@
              decoded-body (json/read-value (:body post-resp))]
          (is (= 401 (:status post-resp)) "Should return 401 Unauthorized")
          (is (= decoded-body {"error" "unauthorized"})))))))
+
+(deftest app-keys-open-only-their-scopes
+  (run-with-storage
+   (fn [{test-config :config}]
+     (let [post (fn [headers]
+                  (:status (http/post (str (:base-url test-config) "/boost")
+                                      {:headers (assoc headers "Content-Type" "application/json")
+                                       :body (json/write-value-as-string (minimal-boost-payload))
+                                       :throw false})))]
+       (testing "an app key with the store scope stores, by either header"
+         (is (= 201 (post {"x-api-key" "store-app-key"})))
+         (is (= 201 (post {"Authorization" "Bearer store-app-key"})))
+         (is (= 201 (post {"Authorization" "bearer   store-app-key "}))))
+       (testing "the old shared key still stores"
+         (is (= 201 (post {"x-api-key" "test-key"}))))
+       (testing "an announce-only key cannot store"
+         (is (= 401 (post {"x-api-key" "announce-app-key"})))
+         (is (= 401 (post {"Authorization" "Bearer announce-app-key"}))))
+       (testing "a key's hash is not a key"
+         (is (= 401 (post {"x-api-key" (appkeys/sha256-hex "store-app-key")}))))
+       (testing "an empty key is no key"
+         (is (= 401 (post {"x-api-key" ""})))
+         (is (= 401 (post {"Authorization" "Bearer "}))))
+       (testing "each header is judged on its own: a bad one does not hide a good one"
+         (is (= 201 (post {"x-api-key" "wrong" "Authorization" "Bearer store-app-key"})))
+         (is (= 201 (post {"x-api-key" "store-app-key" "Authorization" "Bearer wrong"}))))
+       (testing "GET /boosts takes the store scope too"
+         (is (= 200 (:status (http/get (str (:base-url test-config) "/boosts")
+                                       {:headers {"x-api-key" "store-app-key"} :throw false}))))
+         (is (= 401 (:status (http/get (str (:base-url test-config) "/boosts")
+                                       {:headers {"x-api-key" "announce-app-key"} :throw false})))))))))
 
 (deftest smoke-test-404-not-found
   (run-with-storage

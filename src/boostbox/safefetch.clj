@@ -20,7 +20,8 @@
    This started life private to boostbox.nostrbot, guarding the boost-link
    HEAD. It moved here when the feed read and the banner route needed the same
    guarantees; a second copy of this is a second place to get it wrong."
-  (:require [clojure.string :as str]))
+  (:require [clojure.string :as str]
+            [boostbox.version :as version]))
 
 (def default-timeout-ms 10000)
 
@@ -202,7 +203,7 @@
       (doto (.getOutputStream sock)
         (.write (.getBytes (str method " " path " HTTP/1.1\r\n"
                                 "Host: " host "\r\n"
-                                "User-Agent: boostbox-bot\r\n"
+                                "User-Agent: " version/user-agent "\r\n"
                                 "Accept: */*\r\n"
                                 "Connection: close\r\n\r\n")
                            "UTF-8"))

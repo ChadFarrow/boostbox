@@ -69,6 +69,8 @@ nix flake check              # Runs treefmt formatting check
 
 - `src/boostbox/boostbox.clj` — Main application: config, storage, routes, middleware, HTML rendering, server startup (single-file monolith with `(:gen-class)`)
 - `src/boostbox/ulid.clj` — Custom ULID encoding/decoding using Crockford Base32
+- `src/boostbox/appkeys.clj` — The app keys: `BB_APP_KEYS` parsing, scopes, and the `legacy` shared keys. Pure
+- `src/boostbox/version.clj` — The version (from `resources/boostbox/VERSION`) and the one User-Agent
 - `src/boostbox/images.clj` — Loads the page artwork (favicon, background) from `resources/` and names each by a content-hashed `/assets/…` path
 - `src/boostbox/safefetch.clj` — The one door for outbound HTTP to a URL we did not choose. Shared by the bot (boost links, feeds) and the web app (banner art). Also `escape-url`, which percent-encodes what publishers leave in feed addresses (spaces, non-ASCII) so the checks can parse them
 - `src/boostbox/banner.clj` — Draws the 1200×300 PNG a boost note carries, served at `GET /og/boost.png`
@@ -93,6 +95,8 @@ Boost bot (separate process, same uberjar — see "Boost Bot" below):
 - `src/boostbox/forwardbackfill.clj` — `(:gen-class)` one-off: sends MSP's split payments since a date, publishing nothing
 - `src/boostbox/mspnotes.clj` — `(:gen-class)` one-off: exports Boostr_Bot's MSP 2.0 notes, re-posts the ones the bot would publish today (built with MSP, or listed) under MSP 2.0's key, and asks the relays to delete the originals
 - `test/resources/bip340-vectors.csv` — unmodified official BIP-340 vectors from bitcoin/bips
+
+- `scripts/app-key.sh` — makes one app key and its `BB_APP_KEYS` entry; with `--keychain` the key goes into the Keychain and is never printed
 
 Operator scripts (all read-only against the wallet, all prompt for the NWC string with echo off rather than taking it as an argument, where `ps` would expose it):
 
@@ -208,7 +212,11 @@ Redirects are refused (a public host answering 302 with a private address is the
 
 **Storage root is shared (`boost-key?`):** the nostrbot keeps its cursor at `nostrbot/state.json` under the same FS root / S3 bucket the web app reads. Both `list-all` implementations filter through `bb/boost-key?`, which matches only `.../<26-char ULID>.json`. Any sidecar file added to the storage root must not be listable as a boost — a plain `*.json` filter renders it as a phantom boost card on the homepage.
 
-**Configuration:** All via environment variables (see README for full table). Key vars: `ENV`, `BB_PORT`, `BB_BASE_URL`, `BB_STORAGE`, `BB_ALLOWED_KEYS`.
+**Configuration:** All via environment variables (see README for full table). Key vars: `ENV`, `BB_PORT`, `BB_BASE_URL`, `BB_STORAGE`, `BB_ALLOWED_KEYS`, `BB_APP_KEYS`.
+
+**Keys: one per app, by hash, with scopes (`boostbox.appkeys`, since 2026-12-04).** `BB_APP_KEYS` is a JSON list of `{"id","name","key_sha256","scopes"}`; `store` opens `POST /boost` and `GET /boosts`. Only the SHA-256 is configured, so the variable gives nobody a key; `scripts/app-key.sh <id> <scopes> --keychain <service>` makes one straight into the Keychain without printing it. The old shared list `BB_ALLOWED_KEYS` keeps working **for `store` only**, under the id `legacy`: Chad's shared key has been readable in public browser bundles, so it must never open a route that publishes — `appkeys/authenticate` grants it `:store` whatever the route asks, and `app-keys-open-only-their-scopes` pins that. A blank entry in either list is no key (`BB_ALLOWED_KEYS=""` used to parse as the key `""`). A bad `BB_APP_KEYS` never stops the boot — tardbox has a volume, so Railway has already stopped the old container — it is dropped and `::app-keys-invalid` logs only its position and reason. **Every store logs `::boost-stored` with `:key-id` and `:app-name`:** that is the list of apps still on the shared key, and it must be read before the shared key is removed — an outside app on it breaks the day it goes. The key header is `X-Api-Key` or `Authorization: Bearer`; each is judged on its own, so a scope is never assembled from two keys.
+
+**One User-Agent (`boostbox.version`).** Every HTTP request — the Podcast Index, Mastodon, `safefetch` (feeds, boost links, banner art), `store-boost!` and the MSP ingest — sends `Boostr_Bot/<version> (+https://tardbox.com)`, the version read from `resources/boostbox/VERSION` (also the OpenAPI version). Relay WebSockets send none, on purpose. Raise the file's version with a release that changes behaviour.
 
 **`v4v4me` is not Chad's key.** It is the default `BB_ALLOWED_KEYS` of the upstream `noblepayne/boostbox` this repo forks, and the key in the README's examples (upstream text). tardbox runs Chad's own key: on 2026-12-04 its `BB_ALLOWED_KEYS` held exactly one key, and its hash matched Chad's key and not `v4v4me`. So a request with `v4v4me` gets `401` from tardbox. The apps that store boosts on tardbox (BoostMeBitch, StableKraft, the two bots and others) carry Chad's key in their own `BOOSTBOX_API_KEY` or `BBN_BOOSTBOX_API_KEY`. BoostMeBitch's and StableKraft's proxy routes fall back to `v4v4me` only when that variable is unset, which against tardbox means a `401` and an LNURL payment with no descriptor. Never write `v4v4me` down as tardbox's key, and never print the real one: compare by hash.
 
