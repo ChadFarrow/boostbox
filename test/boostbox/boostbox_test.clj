@@ -225,6 +225,47 @@
              (is (str/includes? (get-in resp [:headers "cache-control"]) "immutable"))
              (is (= (seq bytes) (seq (:body resp)))))))))))
 
+;; Railway bills the bytes the app hands its edge, before the edge compresses
+;; them: on 2026-12-10 the homepage was 4.6 MB a copy and 96% of a day's
+;; egress. The app must gzip its own pages for a client that takes it.
+(deftest pages-are-gzipped-for-a-client-that-takes-it
+  (run-with-storage
+   (fn [{test-config :config}]
+     (let [base-url (:base-url test-config)
+           api-key (-> test-config :allowed-keys first)
+           boost-url (-> (http/post (str base-url "/boost")
+                                    {:headers {"x-api-key" api-key
+                                               "Content-Type" "application/json"}
+                                     :body (json/write-value-as-string (minimal-boost-payload))
+                                     :throw false})
+                         :body json/read-value (get "url"))
+           fetch (fn [url accept-encoding]
+                   (http/get url {:headers {"accept-encoding" accept-encoding}
+                                  :decompress-body false
+                                  :as :bytes
+                                  :throw false}))]
+       (doseq [[page url] [["homepage" base-url] ["boost page" boost-url]]]
+         (testing page
+           (let [plain (fetch url "identity")
+                 gz (fetch url "gzip, deflate, br")
+                 plain-body ^bytes (:body plain)
+                 gz-body ^bytes (:body gz)]
+             (is (= 200 (:status plain) (:status gz)))
+             (is (nil? (get-in plain [:headers "content-encoding"])))
+             (is (= "gzip" (get-in gz [:headers "content-encoding"])))
+             (is (str/includes? (str (get-in gz [:headers "vary"])) "Accept-Encoding"))
+             (is (str/includes? (str (get-in plain [:headers "vary"])) "Accept-Encoding"))
+             (is (= (str (alength gz-body)) (get-in gz [:headers "content-length"])))
+             (is (< (* 2 (alength gz-body)) (alength plain-body)) "much smaller")
+             (is (= (seq plain-body)
+                    (seq (.readAllBytes (java.util.zip.GZIPInputStream.
+                                         (java.io.ByteArrayInputStream. gz-body)))))
+                 "the same page once unzipped"))))
+       (testing "the artwork is sent as it is"
+         (let [resp (fetch (str base-url (:path images/v4vbox)) "gzip")]
+           (is (nil? (get-in resp [:headers "content-encoding"])))
+           (is (= (seq (:bytes images/v4vbox)) (seq (:body resp))))))))))
+
 (deftest smoke-test-health
   (run-with-storage
    (fn [{test-config :config}]

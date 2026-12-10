@@ -23,6 +23,7 @@
             [boostbox.ulid :as ulid]
             [com.brunobonacci.mulog :as u]
             [boostbox.images :as images]
+            [boostbox.compress :as compress]
             [boostbox.banner :as banner]
             [boostbox.boostagram :as bg]
             [boostbox.appkeys :as appkeys]
@@ -792,19 +793,29 @@
   (.getBytes (str "<!DOCTYPE html><html>" (homepage-head) (homepage-body boosts sort-param) "</html>")
              "UTF-8"))
 
+(defn- page-with-gzip
+  "A rendered page and, made on first use, its gzip. The homepage is MBs, so
+   it is compressed once per render, not once per request:
+   `compress/wrap-gzip` sends `::compress/gzip` to a client that takes it."
+  [^bytes page]
+  {:page page :gzip (delay (compress/gzip page))})
+
 (defn homepage [storage pages]
   (fn [request]
     (let [sort-param (homepage-sort (get (:query-params request) "sort"))
-          ^bytes page (try
-                        (cached-page pages sort-param
-                                     #(render-homepage (one-card-per-boost (.list-all storage))
-                                                       sort-param))
-                        ;; The empty state, as before, but never cached.
-                        (catch Exception _ (render-homepage [] sort-param)))]
+          {:keys [^bytes page gzip]}
+          (try
+            (cached-page pages sort-param
+                         #(page-with-gzip
+                           (render-homepage (one-card-per-boost (.list-all storage))
+                                            sort-param)))
+            ;; The empty state, as before, but never cached.
+            (catch Exception _ (page-with-gzip (render-homepage [] sort-param))))]
       {:status 200
        :headers {"content-type" "text/html; charset=utf-8"
                  "content-length" (str (alength page))}
-       :body (java.io.ByteArrayInputStream. page)})))
+       :body (java.io.ByteArrayInputStream. page)
+       ::compress/gzip gzip})))
 
 ;; ~~~~~~~~~~~~~~~~~~~ Boost Schemas ~~~~~~~~~~~~~~~~~~~
 
@@ -1617,7 +1628,9 @@
   (comp vthread-wrapper
         correlation-id-wrapper
         mulog-wrapper
-        exception-wrapper-of-last-resort))
+        exception-wrapper-of-last-resort
+        ;; innermost, so a throw in it still gets the 500 above
+        compress/wrap-gzip))
 
 (defn serve
   [cfg storage]
