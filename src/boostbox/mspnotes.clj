@@ -277,7 +277,10 @@
     (catch Exception e
       {:relay url :events [] :error (ex-message e)})))
 
-(defn- fetch-from-all! [relays filter]
+(defn fetch-from-all!
+  "fetch-all! on every relay at once: one {:relay :events :error?} per relay.
+   Also boostbox.boostrshows' reader."
+  [relays filter]
   (mapv deref (mapv #(future (fetch-all! % filter)) relays)))
 
 ;; ~~~~~~~~~~~~~~~~~~~ Commands ~~~~~~~~~~~~~~~~~~~
