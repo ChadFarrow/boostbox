@@ -27,6 +27,7 @@
             [boostbox.banner :as banner]
             [boostbox.mastodon :as mastodon]
             [boostbox.relay :as relay]
+            [boostbox.shownpubs :as shownpubs]
             [boostbox.zaps :as zaps]
             [boostbox.version :as version]
             [boostbox.announce :as ann]
@@ -112,6 +113,11 @@
      ;; tags. Off is a supported way to run: the note still publishes, without
      ;; either.
       :feed-lookup? (truthy? (bb/get-env "BBN_FEED_LOOKUP" "true"))
+     ;; Chad's list of people to tag for a show whose feed names none
+     ;; (resources/boostbox/show-npubs.edn). Read once at start: a bad entry
+     ;; stops the bot here, not on the first boost. Used by Boostr only -- see
+     ;; listed-npubs. See boostbox.shownpubs.
+      :show-npubs (shownpubs/load-table)
      ;; For an app that charges on top of the splits (Fountain), the note says
      ;; what the listener spent, read from the app's own zap receipt. See
      ;; boostbox.zaps.
@@ -692,12 +698,26 @@
       (let [{state :state {url :url} :boostagram} (resolve-feed ctx state {:feed-guid guid})]
         {:state state :ctxt (read-feed-at ctx url (:remote-item-guid b))}))))
 
+(defn- listed-npubs
+  "The people Chad's list names for the boost's show, on Boostr only.
+
+   A bot with BBN_RECIPIENT_NAMES (the msp-bot, signing as MSP 2.0) announces
+   one split of shows that also pay Boostr: v4vmusic Show and Homegrown Hits
+   play MSP albums. The list is for Boostr's notes, so applying it there would
+   tag the same hosts twice, from two accounts, for one boost."
+  [ctx boostagram]
+  (if (seq (:recipient-names ctx))
+    []
+    (shownpubs/listed (:show-npubs ctx) (:feed-guid boostagram))))
+
 (defn- note-npubs
-  "The people a note tags: the album's first, then the show's, each once and
-   no more than one feed may name. On a music show's boost the album's are the
-   artist's, and the cap truncates, so the order is what keeps them."
-  [remote-ctx host-ctx]
-  (->> (concat (:npubs remote-ctx) (:npubs host-ctx))
+  "The people a note tags: the album's first, then the show's, then the people
+   Chad's list names for the show (`listed`), each once and no more than one
+   feed may name. On a music show's boost the album's are the artist's, and
+   the cap truncates, so the order is what keeps them. The list comes last
+   because a feed's own npubs are the podcaster's word; the list is ours."
+  [remote-ctx host-ctx listed]
+  (->> (concat (:npubs remote-ctx) (:npubs host-ctx) listed)
        (reduce (fn [acc n] (if (some #(= (:pubkey %) (:pubkey n)) acc) acc (conj acc n))) [])
        (take feed/max-feed-npubs)
        vec))
@@ -774,7 +794,7 @@
                                                     :song song})
                        :tags (bg/->nip73-tags boostagram
                                               {:boost-url boost-url
-                                               :npubs (note-npubs remote-ctx ctxt)
+                                               :npubs (note-npubs remote-ctx ctxt (listed-npubs ctx boostagram))
                                                :banner-url banner
                                                :client-name client-name
                                                :total-msat total

@@ -1,0 +1,89 @@
+(ns boostbox.shownpubs-test
+  (:require [clojure.string :as str]
+            [clojure.test :refer [deftest testing is]]
+            [boostbox.boostagram :as bg]
+            [boostbox.boostrshows :as shows]
+            [boostbox.nostr :as nostr]
+            [boostbox.nostrbot :as bot]
+            [boostbox.shownpubs :as shownpubs]))
+
+(defn- key-of [c] (nostr/hex->bytes (apply str (repeat 64 c))))
+(defn- pubkey-of [c] (nostr/bytes->hex (nostr/x-only-pubkey (key-of c))))
+(defn- npub-of [c] (nostr/->npub (nostr/x-only-pubkey (key-of c))))
+
+(def show "c1959795-28f1-502d-ad3e-70abf5a034a9")
+
+(defn- edn [m] (pr-str m))
+
+(deftest the-shipped-list-is-valid
+  ;; The bot reads the list at start and refuses a bad entry, so a bad line
+  ;; must fail here, in CI, not in production.
+  (is (map? (shownpubs/load-table))))
+
+(deftest the-list-is-keyed-by-guid-and-checked
+  (let [table (shownpubs/parse (edn {(str/upper-case show) {:show "v4vmusic Show"
+                                                            :npubs [(npub-of "1") (npub-of "2") (npub-of "1")]}}))]
+    (is (= [(pubkey-of "1") (pubkey-of "2")] (mapv :pubkey (shownpubs/listed table show)))
+        "the guid matches in any case, and a person listed twice is tagged once")
+    (is (= [] (shownpubs/listed table "41aace28-8679-5ef1-9958-75cf76c2b5f0")) "an unlisted show tags nobody")
+    (is (= [] (shownpubs/listed table nil)))
+    (is (= [] (shownpubs/listed nil show)) "a bot built without the list tags nobody from it"))
+  (testing "a bad entry stops the load, so a person is never silently not tagged"
+    (doseq [[why m] [["a name is not a guid" {"v4vmusic Show" {:show "x" :npubs [(npub-of "1")]}}]
+                     ["no :show" {show {:npubs [(npub-of "1")]}}]
+                     ["no npubs" {show {:show "x" :npubs []}}]
+                     ["a list, not a vector" {show {:show "x" :npubs (list (npub-of "1"))}}]
+                     ["more than the cap" {show {:show "x" :npubs (mapv npub-of ["1" "2" "3" "4" "5"])}}]
+                     ["hex is not an npub" {show {:show "x" :npubs [(pubkey-of "1")]}}]
+                     ["a typo'd npub" {show {:show "x" :npubs [(str (subs (npub-of "1") 0 20) "qqqq")]}}]
+                     ["one guid twice" {show {:show "x" :npubs [(npub-of "1")]}
+                                        (str/upper-case show) {:show "x" :npubs [(npub-of "2")]}}]]]
+      (is (thrown? clojure.lang.ExceptionInfo (shownpubs/parse (edn m))) why))
+    (is (thrown? clojure.lang.ExceptionInfo (shownpubs/parse "[]")) "not a map")))
+
+(defn- note [table b feed-ctx & {:as overrides}]
+  (bot/build-note (merge {:seckey (key-of "9") :boostbox-url "https://tardbox.com" :feed-lookup? false
+                          :show-npubs table}
+                         overrides)
+                  b {:boost-url "u" :received-msat 21000 :feed-ctx feed-ctx}))
+
+(defn- p-tags [e] (vec (for [[k v] (:tags e) :when (= "p" k)] v)))
+
+(deftest a-listed-show-tags-its-people
+  (let [table (shownpubs/parse (edn {show {:show "v4vmusic Show" :npubs [(npub-of "1") (npub-of "2")]}}))
+        b (bg/normalize {"action" "boost" "podcast" "v4vmusic" "guid" show "value_msat_total" 21000})
+        person (fn [c] {:npub (npub-of c) :pubkey (pubkey-of c)})]
+    (is (= [(pubkey-of "1") (pubkey-of "2")] (p-tags (note table b nil)))
+        "the feed names nobody (or could not be read): the list's people")
+    (is (= [(pubkey-of "3") (pubkey-of "1") (pubkey-of "2")]
+           (p-tags (note table b {:npubs [(person "3") (person "1")]})))
+        "the feed's own npubs first, then the list's, each once")
+    (is (= 4 (count (p-tags (note table b {:npubs (mapv person ["3" "4" "5" "6"])}))))
+        "still no more than four")
+    (is (= [] (p-tags (note table (assoc b :feed-guid "41aace28-8679-5ef1-9958-75cf76c2b5f0") nil)))
+        "another show's boost tags nobody")
+    (is (not (str/includes? (:content (note table b nil)) "npub1"))
+        "a tag notifies; the body stays as it was")
+    (is (= [(pubkey-of "3")]
+           (p-tags (note table b {:npubs [(person "3")]} :recipient-names #{"msp 2.0"})))
+        "the msp-bot keeps the feed's npubs but not the list: Boostr's note already tags them")))
+
+(deftest the-show-list-groups-notes-by-the-host-guid
+  (let [table (shownpubs/parse (edn {show {:show "v4vmusic Show" :npubs [(npub-of "1")]}}))
+        sign (fn [k b] (bot/build-note {:seckey (key-of k) :boostbox-url "https://tardbox.com" :feed-lookup? false
+                                        :show-npubs table}
+                                       (bg/normalize (merge {"action" "boost" "value_msat_total" 21000} b))
+                                       {:boost-url "u" :received-msat 21000 :settled-at 1790000000}))
+        album "8d3aa9e5-1e42-5108-a7e0-463883d35e14"
+        a (sign "9" {"podcast" "v4vmusic" "guid" show})
+        b (sign "9" {"podcast" "v4vmusic Show" "guid" show "remote_feed_guid" album})
+        c (sign "9" {"podcast" "v4vmusic Show" "guid" show "message" "again"})
+        other (sign "9" {"podcast" "Some Album" "guid" album})
+        stranger (sign "8" {"podcast" "v4vmusic" "guid" show})
+        forged (assoc c :id (:id other))
+        rows (shows/summarize (pubkey-of "9") table [a b c c other stranger forged])]
+    (is (= [{:guid show :names ["v4vmusic Show" "v4vmusic"] :notes 3 :tagged 3 :listed? true :last 1790000000}
+            {:guid album :names ["Some Album"] :notes 1 :tagged 0 :listed? false :last 1790000000}]
+           rows)
+        "a remote album counts for the show it was played on; another key's notes, copies and forgeries do not count")
+    (is (str/includes? (shows/render rows) show))))

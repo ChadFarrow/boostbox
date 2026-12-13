@@ -1,0 +1,11 @@
+;; The people a Boostr note tags for a show whose feed names no npub.
+;; Read docs/boostagram.md ("Chad's list") before you add a line.
+;;
+;; Key: the show's <podcast:guid>, the host feed (not an album played in it).
+;; Value: {:show "<title, for people reading this file>"
+;;         :npubs ["npub1…" …]}   ; at most 4; bech32 npub only
+;;
+;; Add a person only with Chad's yes, and only after the npub is checked
+;; against the person's own profile (kind:0, NIP-05, or a post where they name
+;; it). The feed's own npubs are tagged first. Boostr only, not the msp-bot.
+{}

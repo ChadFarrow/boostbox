@@ -457,8 +457,9 @@
       boost-url
       (conj ["r" boost-url])
 
-      ;; The people the feed names. Capped upstream in boostbox.feed: a p tag
-      ;; notifies a stranger under this bot's identity, permanently.
+      ;; The people the feed names, then Chad's list (boostbox.shownpubs).
+      ;; Capped upstream: a p tag notifies a stranger under this bot's
+      ;; identity, permanently.
       (seq npubs)
       (into (for [n npubs] ["p" (:pubkey n)]))
 
@@ -784,8 +785,9 @@
    - **No npub, anywhere.** `sender` on a note is a nostr identifier a Mastodon
      client cannot resolve; as text it is forty characters of noise.
    - **A fediverse link, when the feed declared one.** This is the counterpart
-     of a note's `p` tags, and like them the value comes ONLY from the feed --
-     a podcaster naming their own account in their own RSS. It is emitted as a
+     of a note's `p` tags, and like them the value never comes from the
+     payment -- here ONLY from the feed, a podcaster naming their own account
+     in their own RSS. It is emitted as a
      plain URL and never as an `@mention`: a mention would put this bot's posts
      in someone's notifications on the say-so of whoever paid, which is the
      same attack the `sender`-not-`p` rule exists to stop, with an instance
