@@ -8,4 +8,18 @@
 ;; Add a person only with Chad's yes, and only after the npub is checked
 ;; against the person's own profile (kind:0, NIP-05, or a post where they name
 ;; it). The feed's own npubs are tagged first. Boostr only, not the msp-bot.
-{}
+{;; v4vmusic Show -- Chad, 2026-12-13: "tag Sir Libre and TJ, since that's their show".
+ ;; Sir Libre: his kind:0 (name "Sir Libre", host of v4vmusic.com).
+ ;; Sir TJ: his own account, named by TJ in his podcastindex.social profile
+ ;; (not the band's npub14c7ks…, which is The Doerfels).
+ "c1959795-28f1-502d-ad3e-70abf5a034a9"
+ {:show "v4vmusic Show"
+  :npubs ["npub15z2javq62eh2xpms7yew0uzqsk4dr7t3q3dq4903uuxdyw2ca3kstx6q95"
+          "npub1u6h46jatm7dwdxtef3lr6nu37wuwjhu98wazgkdv870k7rag9dnqscckn9"]}
+
+ ;; Into The Doerfel-Verse -- the band's show. The Doerfels' account (kind:0
+ ;; "The Doerfels", NIP-05 thedoerfels@fountain.fm); Chad, 2026-12-13: the
+ ;; band npub is for the whole band.
+ "41aace28-8679-5ef1-9958-75cf76c2b5f0"
+ {:show "Into The Doerfel-Verse"
+  :npubs ["npub14c7ksq2wln0s9nftjlr0wv2vqpg5xzvw7jezl3whczc0ff2y97eqerl5l2"]}}
