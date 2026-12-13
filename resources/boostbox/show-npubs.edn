@@ -45,4 +45,29 @@
  ;; NIP-05 rollzmcguyver@primal.net checked.
  "8f2eb0c0-3627-59cf-85fc-4e252ddb6954"
  {:show "Rollz Radio"
-  :npubs ["npub1lykcjra3yaetssfucat9rmmn0jegg357ljgm3f6acgxaa88k3rlq6cmzyr"]}}
+  :npubs ["npub1lykcjra3yaetssfucat9rmmn0jegg357ljgm3f6acgxaa88k3rlq6cmzyr"]}
+
+ ;; The next three come from Chad's old BoostBot table
+ ;; (Helipad-to-Nostr-BoostBot/community-pairings.txt); Chad, 2026-12-13:
+ ;; "Five, 6 and 7 are correct".
+
+ ;; Homegrown Hits -- DuhLaurien (NIP-05 duhlaurien@nostrplebs.com checked,
+ ;; kind:0 "fangirl on Homegrown") and marykateultra (kind:0 website
+ ;; homegrownhits.xyz).
+ "ac746d09-7c3b-5bcd-b28a-f12d6456ca8f"
+ {:show "Homegrown Hits"
+  :npubs ["npub19ha7tju4teqp3dmwv4p28wrcy9zd6h6hxkg5mwvjrlfycweazpkse2q0fa"
+          "npub1ujt5f2qj0nave2m9t0s8jxlwufn8msc0hf62zlql0rd9247yuzwqtzmsud"]}
+
+ ;; Before The Sch3m3s ("Behind the Sch3m3s" in the old table) -- BoolySteed
+ ;; (NIP-05 boolysteed@nostrplebs.com checked) and lavish (kind:0 names
+ ;; BehindtheSch3m3s.com; NIP-05 lavish@mk-spook-social.mostr.pub checked).
+ "f38e27af-fb9e-46ef-9ed9-5d8046d094a9"
+ {:show "Before The Sch3m3s"
+  :npubs ["npub1scsqgzjfst9czlqmxf332thu54h2tx6ssnyk9wtapme0jf2w9e6qhuekhy"
+          "npub1g5w8td47hlh5guqp53235r0dgpqhpxmjn7nj2tmsk94r0yp9ehksn7llc8"]}
+
+ ;; Lightning Thrashes -- Sir Libre (same account as for v4vmusic Show).
+ "d5e73072-64a2-56a3-9dcd-4a00bfe561d5"
+ {:show "Lightning Thrashes"
+  :npubs ["npub15z2javq62eh2xpms7yew0uzqsk4dr7t3q3dq4903uuxdyw2ca3kstx6q95"]}}
