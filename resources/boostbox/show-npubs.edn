@@ -22,4 +22,27 @@
  ;; band npub is for the whole band.
  "41aace28-8679-5ef1-9958-75cf76c2b5f0"
  {:show "Into The Doerfel-Verse"
-  :npubs ["npub14c7ksq2wln0s9nftjlr0wv2vqpg5xzvw7jezl3whczc0ff2y97eqerl5l2"]}}
+  :npubs ["npub14c7ksq2wln0s9nftjlr0wv2vqpg5xzvw7jezl3whczc0ff2y97eqerl5l2"]}
+
+ ;; YATA - You Are The Algorithm -- Chad, 2026-12-13: "For Yada, use those two".
+ ;; Permanerd: his kind:0 ("co-hoster of the YATA podcast").
+ ;; Oshi: kind:0 NIP-05 oshi@oshigood.us checked; oshigood.us is a
+ ;; podcast:person href in the feed.
+ "cb8c973f-ed99-4658-b0d8-51524529a31d"
+ {:show "YATA - You Are The Algorithm"
+  :npubs ["npub1zqdpzty2mshxncqqxy2078qax6mlehsxmpx5095wtxw4tpepkr0s2ce6fj"
+          "npub1uzt238htjzpq39dxmltlx60vxym9fetk9czz6kddq6fhvkf4z3usy9qtrh"]}
+
+ ;; V4V Music Spotlight -- Chad, 2026-12-13: "Use this for V for V, music spotlight".
+ ;; Matt Finlay: his kind:0 ("Host of V4V Music Spotlight podcast"),
+ ;; NIP-05 mattfinlay@phafe.com checked.
+ "31e6e997-df26-59d5-9301-1f5928809566"
+ {:show "V4V Music Spotlight"
+  :npubs ["npub12znrejs4k94kp5efhyhk9rzr9jxpy6ymgrlf6py4awpkkhed7cmshs6yg6"]}
+
+ ;; Rollz Radio -- Chad, 2026-12-13: "Use this for Rolls radio".
+ ;; Rollz McGuyver: his kind:0 ("Host of Rollz Radio"),
+ ;; NIP-05 rollzmcguyver@primal.net checked.
+ "8f2eb0c0-3627-59cf-85fc-4e252ddb6954"
+ {:show "Rollz Radio"
+  :npubs ["npub1lykcjra3yaetssfucat9rmmn0jegg357ljgm3f6acgxaa88k3rlq6cmzyr"]}}
