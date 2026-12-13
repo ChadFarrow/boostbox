@@ -13,8 +13,8 @@
 
    A payer still chooses which guid a boost names, so one sat can make the bot
    tag the people listed for any show. That is the same exposure as the feed's
-   own npubs, and it is why an entry names only people who asked for the tag,
-   checked against their own profile. Pure, apart from reading the resource."
+   own npubs, and it is why an entry needs Chad's yes and an npub checked
+   against the person's own profile. Pure, apart from reading the resource."
   (:require [boostbox.boostagram :as bg]
             [boostbox.feed :as feed]
             [clojure.edn :as edn]

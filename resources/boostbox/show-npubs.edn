@@ -5,6 +5,7 @@
 ;; Value: {:show "<title, for people reading this file>"
 ;;         :npubs ["npub1…" …]}   ; at most 4; bech32 npub only
 ;;
-;; Add a person only when they asked for the tag, and only after the npub is
-;; checked against their own profile. The feed's own npubs are tagged first.
+;; Add a person only with Chad's yes, and only after the npub is checked
+;; against the person's own profile (kind:0, NIP-05, or a post where they name
+;; it). The feed's own npubs are tagged first. Boostr only, not the msp-bot.
 {}

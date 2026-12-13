@@ -41,9 +41,10 @@
       (is (thrown? clojure.lang.ExceptionInfo (shownpubs/parse (edn m))) why))
     (is (thrown? clojure.lang.ExceptionInfo (shownpubs/parse "[]")) "not a map")))
 
-(defn- note [table b feed-ctx]
-  (bot/build-note {:seckey (key-of "9") :boostbox-url "https://tardbox.com" :feed-lookup? false
-                   :show-npubs table}
+(defn- note [table b feed-ctx & {:as overrides}]
+  (bot/build-note (merge {:seckey (key-of "9") :boostbox-url "https://tardbox.com" :feed-lookup? false
+                          :show-npubs table}
+                         overrides)
                   b {:boost-url "u" :received-msat 21000 :feed-ctx feed-ctx}))
 
 (defn- p-tags [e] (vec (for [[k v] (:tags e) :when (= "p" k)] v)))
@@ -62,7 +63,10 @@
     (is (= [] (p-tags (note table (assoc b :feed-guid "41aace28-8679-5ef1-9958-75cf76c2b5f0") nil)))
         "another show's boost tags nobody")
     (is (not (str/includes? (:content (note table b nil)) "npub1"))
-        "a tag notifies; the body stays as it was")))
+        "a tag notifies; the body stays as it was")
+    (is (= [(pubkey-of "3")]
+           (p-tags (note table b {:npubs [(person "3")]} :recipient-names #{"msp 2.0"})))
+        "the msp-bot keeps the feed's npubs but not the list: Boostr's note already tags them")))
 
 (deftest the-show-list-groups-notes-by-the-host-guid
   (let [table (shownpubs/parse (edn {show {:show "v4vmusic Show" :npubs [(npub-of "1")]}}))

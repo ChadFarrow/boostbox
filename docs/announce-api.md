@@ -76,4 +76,4 @@ Per app: 30 a minute and 1,000 a day (Chad can set others for your key). Per sen
 
 ## 7. The note
 
-Signed by Boostr_Bot. It differs from a split payment's note in three things: the `app` tag names your app as Chad's key list names it; there is no `recipient` tag (the note stands for the whole boost, not one split); and it is dated when BoostBox queued it. Your message goes out as sent (control characters removed, cut at 500 characters). `p` tags come only from the feed's own npubs, never from your body; the booster is named in a `sender` tag.
+Signed by Boostr_Bot. It differs from a split payment's note in three things: the `app` tag names your app as Chad's key list names it; there is no `recipient` tag (the note stands for the whole boost, not one split); and it is dated when BoostBox queued it. Your message goes out as sent (control characters removed, cut at 500 characters). `p` tags come only from the feed's own npubs and from the BoostBox operator's list of hosts for a show, never from your body; the booster is named in a `sender` tag.
