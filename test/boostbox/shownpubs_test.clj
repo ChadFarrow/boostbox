@@ -62,11 +62,43 @@
         "still no more than four")
     (is (= [] (p-tags (note table (assoc b :feed-guid "41aace28-8679-5ef1-9958-75cf76c2b5f0") nil)))
         "another show's boost tags nobody")
-    (is (not (str/includes? (:content (note table b nil)) "npub1"))
-        "a tag notifies; the body stays as it was")
+    (is (str/includes? (:content (note table b nil))
+                       (str "\n\n👥 nostr:" (npub-of "1") " nostr:" (npub-of "2")))
+        "a tag notifies; the body names them, so a client shows who")
     (is (= [(pubkey-of "3")]
            (p-tags (note table b {:npubs [(person "3")]} :recipient-names #{"msp 2.0"})))
         "the msp-bot keeps the feed's npubs but not the list: Boostr's note already tags them")))
+
+(defn- mentions
+  "The pubkeys a note's body mentions as nostr:npub1…, in order."
+  [e]
+  (vec (for [[_ n] (re-seq #"nostr:(npub1[02-9ac-hj-np-z]+)" (:content e))]
+         (nostr/bytes->hex (nostr/decode-key n "npub")))))
+
+(deftest every-tagged-person-is-named-in-the-text
+  ;; Chad, 2026-12-14: a YATA note p-tagged both hosts and Nostur showed
+  ;; nobody. Clients show a person where the body mentions them (NIP-27).
+  (let [table (shownpubs/parse (edn {show {:show "v4vmusic Show" :npubs [(npub-of "1") (npub-of "2")]}}))
+        b (bg/normalize {"action" "boost" "podcast" "v4vmusic" "guid" show "value_msat_total" 21000
+                         "sender_npub" (npub-of "7")})
+        person (fn [c] {:npub (npub-of c) :pubkey (pubkey-of c)})]
+    (doseq [[why e] [["the list only" (note table b nil)]
+                     ["the feed's, then the list's" (note table b {:npubs [(person "3") (person "1")]})]
+                     ["over the cap" (note table b {:npubs (mapv person ["3" "4" "5" "6"])})]
+                     ["the msp-bot: the feed's only" (note table b {:npubs [(person "3")]} :recipient-names #{"msp 2.0"})]
+                     ["a feed that wrote nostr:npub1…" (note table b {:npubs [{:npub (str "nostr:" (npub-of "3")) :pubkey (pubkey-of "3")}]})]]]
+      (testing why
+        (is (seq (p-tags e)))
+        (is (= (p-tags e) (mentions e)) "the same people, in the same order, each once")
+        (is (= 1 (count (re-seq #"👥" (:content e)))) "on one line")
+        (is (re-find #"\n\nhttps://tardbox\.com/og/boost\.png\?[^\n]+$" (:content e))
+            "the banner is still the last line, on its own, so it still previews")))
+    (is (not (str/includes? (:content (note table b nil)) (npub-of "7")))
+        "never the sender: payer-written, and not a p tag")
+    (let [e (note table (assoc b :feed-guid "41aace28-8679-5ef1-9958-75cf76c2b5f0") nil)]
+      (is (= [] (p-tags e)))
+      (is (not (str/includes? (:content e) "👥")) "nobody tagged: no line")
+      (is (not (str/includes? (:content e) "nostr:"))))))
 
 (deftest the-show-list-groups-notes-by-the-host-guid
   (let [table (shownpubs/parse (edn {show {:show "v4vmusic Show" :npubs [(npub-of "1")]}}))
