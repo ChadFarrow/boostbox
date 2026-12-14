@@ -698,17 +698,34 @@
       (let [{state :state {url :url} :boostagram} (resolve-feed ctx state {:feed-guid guid})]
         {:state state :ctxt (read-feed-at ctx url (:remote-item-guid b))}))))
 
+(defn- show-guid
+  "The guid of the show a boost was paid on, for Chad's list, or nil.
+
+   The app's `guid` first. BoostMeBitch and BoostMeBuddy never send one: they
+   send the show's feed address as `url`, and `remote_feed_guid` names the
+   show on an episode boost but the album inside a song window. So next the
+   `<podcast:guid>` of the feed at `url` (`host-ctx`, read anyway), and last
+   `remote_feed_guid`, only when `remote_item_guid` is the boosted episode
+   itself -- then the remote item is the episode, not a song in it."
+  [b host-ctx]
+  (or (feed-guid-key (:feed-guid b))
+      (feed-guid-key (:guid host-ctx))
+      (let [item (some-> (:item-guid b) str str/trim not-empty)]
+        (when (and item (= item (some-> (:remote-item-guid b) str str/trim)))
+          (feed-guid-key (:remote-feed-guid b))))))
+
 (defn- listed-npubs
-  "The people Chad's list names for the boost's show, on Boostr only.
+  "The people Chad's list names for the boost's show (`show-guid`), on Boostr
+   only.
 
    A bot with BBN_RECIPIENT_NAMES (the msp-bot, signing as MSP 2.0) announces
    one split of shows that also pay Boostr: v4vmusic Show and Homegrown Hits
    play MSP albums. The list is for Boostr's notes, so applying it there would
    tag the same hosts twice, from two accounts, for one boost."
-  [ctx boostagram]
+  [ctx boostagram host-ctx]
   (if (seq (:recipient-names ctx))
     []
-    (shownpubs/listed (:show-npubs ctx) (:feed-guid boostagram))))
+    (shownpubs/listed (:show-npubs ctx) (show-guid boostagram host-ctx))))
 
 (defn- note-npubs
   "The people a note tags: the album's first, then the show's, then the people
@@ -785,7 +802,7 @@
         song (note-song boostagram remote-ctx)
         ;; One vector for the p tags and the body's people line, so the two
         ;; always name the same people: the same order, dedupe and cap.
-        npubs (note-npubs remote-ctx ctxt (listed-npubs ctx boostagram))
+        npubs (note-npubs remote-ctx ctxt (listed-npubs ctx boostagram ctxt))
         banner (bg/banner-url (:boostbox-url ctx) boostagram art total client-name song)]
     (nostr/sign-event seckey
                       {:kind 1

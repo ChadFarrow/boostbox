@@ -119,3 +119,39 @@
            rows)
         "a remote album counts for the show it was played on; another key's notes, copies and forgeries do not count")
     (is (str/includes? (shows/render rows) show))))
+
+(deftest a-boost-with-no-feed-guid-finds-the-show
+  ;; Chad, 2026-12-14: "this didn't tag the hosts". BoostMeBitch and
+  ;; BoostMeBuddy never send blip-10's `guid`. They send the show's feed
+  ;; address as `url`, and `remote_feed_guid` names the show on an episode
+  ;; boost but the album inside a song window. Four Boostr notes for listed
+  ;; shows (v4vmusic Show twice, YATA, Homegrown Hits) tagged nobody.
+  (let [table (shownpubs/parse (edn {show {:show "v4vmusic Show" :npubs [(npub-of "1") (npub-of "2")]}}))
+        album "8d3aa9e5-1e42-5108-a7e0-463883d35e14"
+        episode "da49acad-582e-460f-a18b-7bb6e69db6fc"
+        wire {"action" "boost" "app_name" "BoostMeBitch" "feed_title" "v4vmusic Show"
+              "url" "https://cdn.kolomona.com/podcasts/v4vmusic/v4vmusic-rss.xml" "feedID" 7037193
+              "episode_guid" episode "value_msat_total" 21000}
+        episode-boost (bg/normalize (assoc wire "remote_feed_guid" show "remote_item_guid" episode))
+        song-boost (bg/normalize (assoc wire "remote_feed_guid" album
+                                        "remote_item_guid" "514b299d-935b-4424-9ab4-62eecf7ef0a7"))
+        listed [(pubkey-of "1") (pubkey-of "2")]]
+    (is (nil? (:feed-guid episode-boost)) "the shape BMB sends: no feed guid")
+    (is (= listed (p-tags (note table episode-boost {:guid show})))
+        "an episode boost: the show's feed, read from `url`, names its own guid")
+    (is (= listed (p-tags (note table episode-boost nil)))
+        "an episode boost whose feed could not be read: remote_feed_guid is the show")
+    (is (= listed (p-tags (note table song-boost {:guid show})))
+        "a song-window boost: remote_feed_guid is the album, and the show's feed names the show")
+    (is (str/includes? (:content (note table song-boost {:guid show}))
+                       (str "👥 nostr:" (npub-of "1") " nostr:" (npub-of "2")))
+        "and the body names them")
+    (is (= [] (p-tags (note table song-boost nil)))
+        "a song-window boost with no feed read: the album is not the show")
+    (is (= [] (p-tags (note table (bg/normalize (assoc wire "remote_feed_guid" show
+                                                       "remote_item_guid" "514b299d-935b-4424-9ab4-62eecf7ef0a7"))
+                            nil)))
+        "remote_feed_guid stands for the show only when it names the boosted episode")
+    (is (= [] (p-tags (note table (assoc episode-boost :feed-guid "41aace28-8679-5ef1-9958-75cf76c2b5f0")
+                            {:guid show})))
+        "a feed guid the app sent still wins: the feed read does not add a second show")))
