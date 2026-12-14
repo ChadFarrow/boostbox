@@ -783,6 +783,9 @@
                                         :fallback-art fallback-art
                                         :pi-asked? pi-asked?}))
         song (note-song boostagram remote-ctx)
+        ;; One vector for the p tags and the body's people line, so the two
+        ;; always name the same people: the same order, dedupe and cap.
+        npubs (note-npubs remote-ctx ctxt (listed-npubs ctx boostagram))
         banner (bg/banner-url (:boostbox-url ctx) boostagram art total client-name song)]
     (nostr/sign-event seckey
                       {:kind 1
@@ -791,10 +794,11 @@
                                                    {:boost-url boost-url
                                                     :received-msat received-msat
                                                     :banner-url banner
-                                                    :song song})
+                                                    :song song
+                                                    :npubs npubs})
                        :tags (bg/->nip73-tags boostagram
                                               {:boost-url boost-url
-                                               :npubs (note-npubs remote-ctx ctxt (listed-npubs ctx boostagram))
+                                               :npubs npubs
                                                :banner-url banner
                                                :client-name client-name
                                                :total-msat total

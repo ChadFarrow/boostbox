@@ -481,7 +481,24 @@
             around it"
     (is (= "\u26a1 Boost \u26a1\n\nBoosted 1 sats\n\nhttps://b/x.png"
            (bg/->note-content (bg/normalize {"action" "boost" "value_msat_total" 1000})
-                              {:banner-url "https://b/x.png"})))))
+                              {:banner-url "https://b/x.png"}))))
+
+  (testing "the people the p tags notify are named in the body, above the
+            banner, so a client shows who was tagged"
+    (let [b (bg/normalize {"action" "boost" "value_msat_total" 1000})
+          person {:npub bmb-npub :pubkey bmb-hex}]
+      (is (= (str "\u26a1 Boost \u26a1\n\nBoosted 1 sats\n\n\ud83d\udc65 nostr:" bmb-npub "\n\nhttps://b/x.png")
+             (bg/->note-content b {:banner-url "https://b/x.png" :npubs [person person]}))
+          "once each, and the banner still last on its own")
+      (is (= (str "\u26a1 Boost \u26a1\n\nBoosted 1 sats\n\n\ud83d\udc65 nostr:" bmb-npub)
+             (bg/->note-content b {:npubs [person]}))
+          "no banner: the line ends the note")
+      (is (= (str "\u26a1 Boost \u26a1\n\nBoosted 1 sats\n\n\ud83d\udc65 nostr:" bmb-npub)
+             (bg/->note-content b {:npubs [{:npub "npub1typo" :pubkey bmb-hex}]}))
+          "named by the key the tag carries, not by the feed's spelling")
+      (doseq [npubs [nil [] [{:pubkey "zz"}] [{:pubkey "abcd"}]]]
+        (is (= "\u26a1 Boost \u26a1\n\nBoosted 1 sats" (bg/->note-content b {:npubs npubs}))
+            "nobody, or no valid key: the note as it was")))))
 
 (deftest banner-url-is-a-permanent-contract
   (testing "the parameter names are boostmebitch's, and every note ever

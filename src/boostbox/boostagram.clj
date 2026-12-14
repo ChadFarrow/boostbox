@@ -549,6 +549,33 @@
   (when title
     (str "🎵 " title (when artist (str " by " artist)))))
 
+(defn- mention
+  "A NIP-27 mention of the person behind a `p` tag: `nostr:npub1…`, re-encoded
+   from the tag's own hex pubkey. Not the `:npub` text a feed wrote: the
+   mention must name exactly the key the tag notifies, in canonical form,
+   because it is signed into the note forever. nil for a pubkey that is not
+   32 bytes of hex."
+  [{:keys [pubkey]}]
+  (try
+    (let [k (nostr/hex->bytes (str pubkey))]
+      (when (= 32 (alength ^bytes k)) (str "nostr:" (nostr/->npub k))))
+    (catch Exception _ nil)))
+
+(defn- people-line
+  "\"👥 nostr:npub1… nostr:npub1…\": the people the note's `p` tags notify, so a
+   client shows their names in the text. Most clients (Nostur among them, as
+   Chad saw on 2026-12-14) show a tagged person only where the content
+   mentions them; a bare `p` tag notifies the person and shows nothing. nil
+   with no npubs.
+
+   No word for who they are: on a music boost the album's npubs are the
+   artist's, on a show they are its hosts, and a feed's `podcast:person` can
+   be a guest. Never the sender: `npubs` is only what the tags carry, and the
+   sender is not a `p` tag (see sender-npub)."
+  [npubs]
+  (when-let [ms (seq (distinct (keep mention npubs)))]
+    (str "👥 " (str/join " " ms))))
+
 (def banner-param-order
   "The order the query string is written in.
 
@@ -660,9 +687,16 @@
    and the episode, but what the listener boosted was the song playing in it,
    which the boost carries only as two remote guids. `song` is note-song's
    answer, read by the bot from the song's own feed; with none, the note is
-   exactly what it was before the line existed."
-  [b {:keys [received-msat banner-url song]}]
+   exactly what it was before the line existed.
+
+   The people line is the third departure (Chad, 2026-12-14: \"Yeah I want
+   these to be visible\"). `npubs` is the same vector the note's `p` tags are
+   built from, so every tagged person is mentioned once and nobody else is.
+   It sits above the banner, after a blank line, so the banner URL stays the
+   last line on its own. With no npubs, the note is exactly what it was."
+  [b {:keys [received-msat banner-url song npubs]}]
   (let [total (note-total-msat b received-msat)
+        people (people-line npubs)
         show (:podcast b)
         episode (:episode b)
         sender (:sender-name b)
@@ -685,6 +719,7 @@
           (when app [(str (if (:episode? app) "▶️ Listen on " "🎧 Find it on ")
                           (:label app))
                      (:url app)])
+          (when people ["" people])
           (mapcat (fn [l] ["" l]) links))
          (str/join "\n")
          (str/trimr))))
