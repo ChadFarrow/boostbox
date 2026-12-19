@@ -642,7 +642,7 @@
   ;; Chad keeps a copy of everything his bots publish on his own relay. It
   ;; takes writes only from allow-listed pubkeys, so a new bot key must be
   ;; added there too.
-  (is (= ["wss://relay.damus.io" "wss://nos.lol" "wss://relay.primal.net" "wss://chadf.nostr1.com"]
+  (is (= ["wss://relay.fountain.fm" "wss://relay.primal.net" "wss://nos.lol" "wss://relay.damus.io" "wss://chadf.nostr1.com"]
          (#'bot/csv bot/default-relays))))
 
 (deftest filter-env-vars-parse-to-case-folded-sets
