@@ -87,7 +87,7 @@
    :remote-item-guid "remote_item_guid" :group "uuid"
    ;; not "ts", for the reason given at boostbox->blip10
    :position "position"
-   :value-msat "value_msat" :value-msat-total "value_msat_total"})
+   :value-msat "value_msat" :value-msat-total "value_msat_total" :nostr "nostr"})
 
 (defn- boostagram->tlv
   "Last resort, when no original metadata survived: the normalized boostagram under

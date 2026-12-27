@@ -152,3 +152,9 @@
     (is (= [1000 1001] (mapv #(get % "time") dropped)))
     (is (= "h2" (get (first pending) "payment_hash")))
     (is (= ["a" "b"] (mapv #(get % "payment_hash") (take-last 2 pending))))))
+
+(deftest the-payers-nostr-choice-reaches-msp
+  (let [tlv-of #(json/read-value (get (fwd/->record %) "tlv"))
+        meta {"action" "boost" "recipient_name" "MSP 2.0" "nostr" false}]
+    (is (false? (get (tlv-of (boost "h6" :tlv-json nil :link-metadata meta)) "nostr")))
+    (is (false? (get (tlv-of (boost "h7" :tlv-json nil :boostagram (bg/normalize meta))) "nostr")))))

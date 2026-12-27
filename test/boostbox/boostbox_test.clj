@@ -1065,3 +1065,33 @@
                                                    :position 1764878400))
                                      :throw false})))
          "a record that breaks a rule is still stored, as today"))))
+
+(deftest the-payers-nostr-choice-survives-from-post-to-header
+  (run-with-storage
+   ["FS" "S3"]
+   (fn [{test-config :config storage :storage}]
+     (let [base-url (:base-url test-config)
+           post! (fn [extra]
+                   (http/post (str base-url "/boost")
+                              {:headers {"x-api-key" "test-key" "Content-Type" "application/json"}
+                               :body (json/write-value-as-string (merge (minimal-boost-payload) extra))
+                               :throw false}))]
+       ;; an odd value is kept as sent: this field refuses no record
+       (doseq [v [false true "false" "maybe" nil 0]]
+         (testing (pr-str v)
+           (let [resp (post! {:nostr v})
+                 {:strs [id url]} (json/read-value (:body resp))
+                 header (-> (http/head url) (get-in [:headers "x-rss-payment"])
+                            (java.net.URLDecoder/decode "UTF-8") json/read-value)]
+             (is (= 201 (:status resp)))
+             (is (= v (get (.retrieve storage id) "nostr" ::lost)))
+             (is (= v (get header "nostr" ::lost))))))
+       (testing "a record without it does not gain it"
+         (let [{:strs [id]} (json/read-value (:body (post! {})))]
+           (is (not (contains? (.retrieve storage id) "nostr")))))
+       (testing "app developers can find it in the API's own document"
+         (is (str/includes? (:body (http/get (str base-url "/openapi.json"))) "\"nostr\"")))))))
+
+(deftest an-announced-record-keeps-the-payers-nostr-choice
+  (is (false? (get (bb/announce-record (boostagram "nostr" false) "app" 1796434244) "nostr")))
+  (is (not (contains? (bb/announce-record (boostagram) "app" 1796434244) "nostr"))))

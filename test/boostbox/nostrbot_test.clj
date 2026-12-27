@@ -11,6 +11,7 @@
             [boostbox.mastodon :as mastodon]
             [boostbox.banner :as banner]
             [boostbox.safefetch :as sf]
+            [boostbox.zaps :as zaps]
             [com.brunobonacci.mulog.core :as mulog-core]
             [jsonista.core :as json]))
 
@@ -1787,3 +1788,109 @@
       (bot/poll-once! (ctx a) ::session)
       (is (= [1 1] [@stored @published]) "the same payment is not stored or published again")
       (is (= 500 (count (get @a "api_recent")))))))
+
+;; ~~~~~~~~~~~~~~~~~~~ "nostr": false ~~~~~~~~~~~~~~~~~~~
+;;
+;; The payer chose "Don't post". The payment, its BoostBox record and MSP's
+;; chart are as for any boost; no Nostr event is made for it, ever.
+
+(defn- keysend-tx
+  "A keysend as the wallet lists it, its TLV holding `fields` over a boost."
+  [hash settled-at fields]
+  {"payment_hash" hash "amount" 21000 "settled_at" settled-at
+   "metadata" {"tlv_records"
+               [{"type" 7629169
+                 "value" (nostr/bytes->hex
+                          (.getBytes (json/write-value-as-string
+                                      (merge {"action" "boost" "app_name" "Fountain" "name" "MSP 2.0"
+                                              "podcast" "A Show" "message" "hi" "value_msat_total" 2100000
+                                              "guid" "c90e609a-df1e-596a-bd5e-57bcc8aad6cc"}
+                                             fields))
+                                     "UTF-8"))}]}})
+
+(defn- off-poll!
+  "Poll `txs` with every way out of the process recorded. Answers what went
+   where, and the poll's log pairs by event."
+  [c txs & {:keys [link polls] :or {polls 1}}]
+  (let [out (atom {:events [] :stored [] :posts [] :zap-lookups 0 :sent [] :logs []})
+        put! (fn [k v] (swap! out update k conj v))]
+    (with-redefs [nwc/list-transactions! (fn [_ _] txs)
+                  bot/fetch-boost-metadata! (fn [_] link)
+                  bot/store-boost! (fn [_ p] (put! :stored p) {:id "01K9" :url "https://tardbox.com/boost/01K9"})
+                  bot/publish-mastodon! (fn [_ b _] (put! :posts b) "109")
+                  zaps/find-spent! (fn [& _] (swap! out update :zap-lookups inc) nil)
+                  fwd/send! (fn [_ batch] (swap! out update :sent into batch) {:ok? true :status 200})
+                  relay/publish-to-relays! (fn [_ e] (put! :events e) {:ok? true :results []})
+                  mulog-core/log* (fn [_ event pairs]
+                                    (put! :logs (assoc (apply hash-map pairs) :event event)))]
+      (dotimes [_ polls] (bot/poll-once! c ::session)))
+    @out))
+
+(defn- poll-line [out] (first (filter #(= ::bot/poll (:event %)) (:logs out))))
+
+(deftest a-boost-kept-off-nostr-is-stored-and-never-announced
+  (doseq [v [false "False "]]
+    (testing (pr-str v)
+      (let [a (atom {"cursor" 50 "recent" []})
+            t (keysend-tx (str "off-" (pr-str v)) 100 {"nostr" v})
+            out (off-poll! (masto-ctx a :app-zap-lookup? true) [t] :polls 3)]
+        (is (empty? (:events out)))
+        (is (empty? (:posts out)) "nor on Mastodon, from where a bridge carries posts to Nostr")
+        (is (zero? (:zap-lookups out)) "no relay is asked about it either")
+        (is (= [false] (map #(get % "nostr") (:stored out)))
+            "one BoostBox record, as for any boost, which says so too")
+        (is (= {:off-nostr 1} (:skipped (poll-line out))))
+        (is (zero? (:boosts (poll-line out))))
+        (is (= 1 (count (filter #(= :off-nostr (:reason %)) (:logs out)))) "narrated once in three polls")
+        (is (= 100 (get @a "cursor")) "it is done with")
+        (is (= "off-nostr" (get (first (get @a "recent")) "skipped")))))))
+
+(deftest a-boost-without-a-no-is-announced-as-before
+  (doseq [[i fields] (map-indexed vector [{} {"nostr" nil} {"nostr" true} {"nostr" "x"} {"nostr" {"a" 1}}
+                                          {"message" "\"nostr\": false"}])]
+    (let [a (atom {"cursor" 50 "recent" []})
+          out (off-poll! (ctx a) [(keysend-tx (str "on-" i) 100 fields)])]
+      (is (= 1 (count (:events out))) (pr-str fields))
+      (is (= {} (:skipped (poll-line out)))))))
+
+(deftest a-boost-link-can-keep-a-boost-off-nostr
+  (let [a (atom {"cursor" 50 "recent" []})
+        out (off-poll! (ctx a) [link-tx] :link (assoc linked-metadata "nostr" false) :polls 2)]
+    (is (empty? (:events out)))
+    (is (empty? (:stored out)) "its record is where the link points")
+    (is (= {:off-nostr 1} (:skipped (poll-line out))))
+    (is (= "off-nostr" (get (first (get @a "recent")) "skipped"))))
+  (testing "a TLV that is not a boost still speaks for a link on the same payment"
+    (let [a (atom {"cursor" 50 "recent" []})
+          t (assoc (keysend-tx "both" 100 {"action" "stream" "nostr" false})
+                   "description" (get link-tx "description"))]
+      (is (empty? (:events (off-poll! (ctx a) [t] :link linked-metadata)))))))
+
+(deftest a-boost-kept-off-nostr-stays-off-after-a-lost-state-and-a-failed-store
+  (testing "a backfill with no memory of it"
+    (let [a (atom {})]
+      (is (empty? (:events (off-poll! (ctx a :backfill-sec 1000000) [(keysend-tx "lost" 100 {"nostr" false})]))))))
+  (testing "a retry of a payment already stored"
+    (let [a (atom {"cursor" 50 "recent" [{"payment_hash" "again" "boost_id" "01K9"
+                                          "url" "https://tardbox.com/boost/01K9"}]})
+          out (off-poll! (ctx a) [(keysend-tx "again" 100 {"nostr" false})])]
+      (is (empty? (:events out)))
+      (is (empty? (:stored out)))))
+  (testing "a dry run shows no note for it"
+    (let [a (atom {"cursor" 50 "recent" []})
+          out (off-poll! (ctx a :dry-run? true) [(keysend-tx "dry" 100 {"nostr" false})])]
+      (is (not-any? #(= ::bot/dry-run-note (:event %)) (:logs out))))))
+
+(deftest a-boost-kept-off-nostr-still-reaches-the-chart
+  (let [a (atom {"cursor" 50 "recent" []})
+        out (off-poll! (fwd-ctx a) [(keysend-tx "chart" 100 {"nostr" false})])]
+    (is (empty? (:events out)))
+    (is (= ["chart"] (hashes (:sent out))))
+    (is (false? (get (json/read-value (get (first (:sent out)) "tlv")) "nostr")) "with the payer's own bytes")))
+
+(deftest one-leg-kept-off-nostr-keeps-the-boosts-next-leg-off
+  (let [off (assoc-in app-split [:boostagram :nostr] false)
+        a (atom {"cursor" 1793111000 "recent" []})
+        {:keys [published]} (two-payments-poll! a (ctx a) [app-split-tx feed-split-tx]
+                                                {app-split-tx off feed-split-tx feed-split})]
+    (is (empty? published) "the same boost, paid again by an app that marked only one leg")))

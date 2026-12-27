@@ -207,6 +207,20 @@
 (defn to-repost [filters resolved posted notes]
   (filterv #(and (selected? filters resolved %) (not (contains? posted (tag % "r")))) notes))
 
+(defn payer-choice
+  "What the note's BoostBox record says about posting it: :off when the payer
+   kept the boost off Nostr (bg/off-nostr?), :unreadable when the record does
+   not answer, else :post. The exported note cannot say: it carries no such
+   field, and a bot older than the field published such a boost."
+  [e]
+  (if-let [url (tag e "r")]
+    (let [record (bot/fetch-boost-metadata! url)]
+      (cond
+        (not (map? record)) :unreadable
+        (bg/off-nostr? (bg/normalize record)) :off
+        :else :post))
+    :post))
+
 (defn deletion-events
   "NIP-09 requests for `ids`, fifty notes to a request so no one event nears a
    relay's size limit -- or `per-request`. relay.fountain.fm answers OK to a
@@ -348,9 +362,12 @@
                          ""))
             posted (permalinks (map wire->event
                                     (mapcat :events (fetch-from-all! relays {"kinds" [1] "authors" [me]}))))
-            todo (to-repost filters resolved posted notes)]
+            {todo :post off :off unreadable :unreadable}
+            (group-by payer-choice (to-repost filters resolved posted notes))]
         (println (count notes) "exported;" (count (filter #(selected? filters resolved %) notes)) "selected;"
                  (count todo) "not yet posted by" (nostr/->npub (nostr/hex->bytes me)))
+        (println (count off) "kept off Nostr by the payer and"
+                 (count unreadable) "whose record could not be read: not posted. Run again for the second kind.")
         (doseq [e todo] (println " " (describe e)))
         (if-not apply?
           (do (println "dry run: nothing published. Add --apply to post these.") 0)
@@ -362,7 +379,7 @@
                                    (cond-> failed (not (:ok? r)) inc)))
                                0 (map-indexed vector todo))]
             (println (- (count todo) failed) "posted," failed "refused by every relay")
-            (if (pos? failed) 1 0)))))))
+            (if (or (pos? failed) (seq unreadable)) 1 0)))))))
 
 (defn- delete! [{:keys [relays file seckey apply? interval-ms per-request]}]
   (let [notes (read-notes file)]

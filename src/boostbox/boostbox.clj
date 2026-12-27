@@ -850,6 +850,13 @@
    ;; field is stored but invisible in the OpenAPI docs, so app authors cannot
    ;; discover it.
    [:sender_npub {:optional true} [:maybe :string]]
+   ;; The payer's choice, experimental (podcast-namespace discussion 809).
+   ;; Declared so app authors can find it, and :any so that no value of it can
+   ;; refuse a record: the bot decides what counts as a no (bg/off-nostr?).
+   [:nostr {:optional true
+            :json-schema {:type "boolean"
+                          :description "false: no Nostr event of any kind for this payment. Experimental."}}
+    :any]
    [:recipient_name {:optional true} [:maybe :string]]
    [:recipient_address {:optional true} [:maybe :string]]
    [:value_usd {:optional true} [:maybe [:double {:min 0.0}]]]

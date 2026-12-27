@@ -264,3 +264,15 @@
     (run! (ctx a) [(entry qid bid "url" nil)] {})
     (is (nil? (get @a "announce_retry")) "no address, no memo, no Podcast Index: nothing can answer later")
     (is (= "feed-not-verified" (get (get (#'bot/seen-index @a) (str "api:" bid)) "skipped")))))
+
+(deftest an-announced-boost-kept-off-nostr-is-never-posted
+  (let [a (fresh)
+        off (entry (bb/gen-ulid) (bb/gen-ulid) "nostr" false)
+        on (entry (bb/gen-ulid) (bb/gen-ulid) "group" "g-2")
+        feeds {show-url guid}
+        {:keys [events]} (run! (ctx a) [off on] feeds)]
+    (is (= 1 (count events)) "the boost behind it still goes out")
+    (is (some #(= ["r" (get on "url")] %) (:tags (first events))))
+    (testing "and it is handled: the next pull does not read it again"
+      (is (= "off-nostr" (get (get (#'bot/seen-index @a) (str "api:" (get off "boost_id"))) "skipped")))
+      (is (empty? (:events (run! (ctx a) [off on] feeds)))))))

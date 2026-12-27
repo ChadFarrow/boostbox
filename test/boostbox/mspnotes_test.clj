@@ -257,3 +257,23 @@
     (is (= 2 (repost! (assoc opts :guids #{} :generators #{}))) "name albums, artists or generators")
     (is (= 2 (repost! (assoc opts :guids #{} :generators msp-generators)))
         "the old notes carry no feed address, so a generator is found only through the index")))
+
+(deftest a-re-post-asks-the-record-whether-the-payer-kept-it-off-nostr
+  (let [f (temp-file)
+        ids ["01ON" "01OFF" "01GONE"]
+        records {"https://tardbox.com/boost/01ON" {"action" "boost"}
+                 "https://tardbox.com/boost/01OFF" {"action" "boost" "nostr" false}}
+        published (atom [])]
+    (ms/write-notes! f (map-indexed (fn [i id] (note {:guid album :id id :at (+ 1790000000 i)})) ids))
+    (with-redefs-fn {#'ms/fetch-from-all! (fn [_ _] [])
+                     #'bot/fetch-boost-metadata! #(get records %)
+                     #'relay/publish-to-relays! (fn [_ e] (swap! published conj e) {:ok? true :results []})}
+      #(let [status (atom nil)
+             out (with-out-str
+                   (reset! status (#'ms/repost! {:seckey msp-key :relays [] :file f :guids #{album}
+                                                 :client-name "MSP 2.0" :apply? true :interval-ms 0})))]
+         (is (= ["https://tardbox.com/boost/01ON"] (map (fn [e] (tag e "r")) @published))
+             "not the one the payer kept off Nostr, nor one whose record cannot be read")
+         (is (= 1 @status) "a record that could not be read is work left over")
+         (is (re-find #"1 kept off Nostr" out))
+         (is (re-find #"1 whose record could not be read" out))))))

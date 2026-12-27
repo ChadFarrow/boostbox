@@ -100,6 +100,16 @@
 
 ;; ~~~~~~~~~~~~~~~~~~~ Normalization ~~~~~~~~~~~~~~~~~~~
 
+(defn- nostr-choice
+  "The payer's `nostr` field: false, true, or nil for no choice. The text
+   \"false\" is a no too, because a no that is missed publishes something
+   nobody can take back. Any other value is no choice."
+  [v]
+  (cond
+    (boolean? v) v
+    (and (string? v) (= "false" (str/lower-case (str/trim v)))) false
+    :else nil))
+
 (defn normalize
   "Normalize a parsed blip-10 boostagram (string keys) into a keyword-keyed map
    with consistent types.
@@ -153,7 +163,18 @@
                    (->int (get* m "time_seconds"))
                    (->int (get* m "position")))
      :value-msat (->int (get* m "value_msat"))
-     :value-msat-total (->int (get* m "value_msat_total"))}))
+     :value-msat-total (->int (get* m "value_msat_total"))
+     ;; experimental: podcast-namespace discussion 809; see off-nostr?
+     :nostr (nostr-choice (get m "nostr"))}))
+
+(defn off-nostr?
+  "Whether the payer chose \"Don't post\" for this boost: `\"nostr\": false` in
+   the boostagram. No Nostr event of any kind may then be made for the payment,
+   whatever the bot's settings say. Everything else -- true, absent, null, a
+   value of another type -- leaves the bot's settings to decide, as before the
+   field existed. `b` is a normalized boostagram, or nil."
+  [b]
+  (false? (:nostr b)))
 
 (defn boost?
   "Only manual boosts are worth republishing by default. Per-minute streaming
@@ -364,7 +385,9 @@
            "item_title" (:episode b)
            "remote_feed_guid" (:remote-feed-guid b)
            "remote_item_guid" (:remote-item-guid b)
-           "group" (:group b)})))
+           "group" (:group b)
+           ;; the record says so too, for whoever reads it back
+           "nostr" (:nostr b)})))
 
 ;; ~~~~~~~~~~~~~~~~~~~ NIP-73 tags ~~~~~~~~~~~~~~~~~~~
 

@@ -251,3 +251,19 @@
       (is (= 333000 (:value-msat-total b)) "the whole boost, not this split")
       (is (= 105000 (:received-msat r)) "what actually arrived")
       (is (= 4910 (:position b)) "ts is seconds into the episode"))))
+
+(deftest the-nostr-choice-is-read-from-the-tlv-and-from-the-wallets-copy
+  (let [hex #(nostr/bytes->hex (.getBytes (json/write-value-as-string %) "UTF-8"))
+        blip {"action" "boost" "name" "Boostr" "value_msat_total" 21000}
+        choice (fn [tlv wallet]
+                 (:nostr (nwc/extract-boostagram
+                          {"metadata" (cond-> {}
+                                        tlv (assoc "tlv_records" [{"type" 7629169 "value" (hex tlv)}])
+                                        wallet (assoc "boostagram" wallet))})))]
+    (is (false? (choice (assoc blip "nostr" false) nil)))
+    (is (false? (choice nil (assoc blip "nostr" false))) "the wallet's copy, with no TLV")
+    (is (false? (choice (assoc blip "nostr" false) blip)) "a wallet that drops the field")
+    (is (false? (choice blip (assoc blip "nostr" "false"))) "either one saying no is a no")
+    (is (nil? (choice blip blip)))
+    (testing "a wallet copy that is no object breaks nothing"
+      (is (nil? (choice blip "nostr: false"))))))

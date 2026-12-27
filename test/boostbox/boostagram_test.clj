@@ -959,3 +959,29 @@
     (is (nil? (:value-msat-total b)))
     (is (nil? (:value-msat b))))
   (is (= 754 (:position (bg/normalize {"ts" 754.9})))))
+
+;; ~~~~~~~~~~~~~~~~~~~ "nostr": false ~~~~~~~~~~~~~~~~~~~
+
+(deftest only-a-payers-false-keeps-a-boost-off-nostr
+  (let [off? #(bg/off-nostr? (bg/normalize (merge {"action" "boost" "message" "hi"} %)))]
+    (testing "false, and the text false however it is written"
+      (doseq [v [false "false" "False" " FALSE\n"]]
+        (is (true? (off? {"nostr" v})) (pr-str v))))
+    (testing "absent, null and anything else are as before the field existed"
+      (is (false? (off? {})))
+      (doseq [v [nil true "true" "" "no" "0" 0 1 {} {"nostr" false} [] [false]]]
+        (is (false? (off? {"nostr" v})) (pr-str v))))
+    (testing "the word in a text is not the field, nor is another spelling of the key"
+      (is (false? (off? {"message" "\"nostr\": false"})))
+      (is (false? (off? {"Nostr" false}))))
+    (testing "no boostagram has no choice"
+      (is (false? (bg/off-nostr? nil)))
+      (is (false? (bg/off-nostr? (bg/normalize "nostr: false")))))))
+
+(deftest a-stored-leg-keeps-the-payers-nostr-choice
+  (let [stored #(bg/->boost-payload (bg/normalize (merge {"action" "boost"} %)) {:received-msat 1000})]
+    (is (false? (get (stored {"nostr" false}) "nostr")))
+    (is (false? (get (stored {"nostr" "False"}) "nostr")))
+    (is (true? (get (stored {"nostr" true}) "nostr")))
+    (is (not (contains? (stored {}) "nostr")) "a record of a boost without it does not gain it")
+    (is (not (contains? (stored {"nostr" "maybe"}) "nostr")))))
