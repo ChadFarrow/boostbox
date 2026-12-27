@@ -224,19 +224,24 @@
    only a fallback: Alby Hub's Boostagram struct keeps feedID/itemID but drops
    every GUID, and without the feed GUID the note cannot be tagged to the
    podcast under NIP-73. Returns a normalized map, or nil for an ordinary
-   payment that carries no boostagram."
+   payment that carries no boostagram.
+
+   The payer's no to Nostr (bg/off-nostr?) counts from either one."
   [tx]
-  (let [raw (boostagram-tlv tx)]
-    (or (when raw
-          (try
-            (some-> (decode-tlv-value raw) (json/read-value) (bg/normalize))
-            (catch Exception e
-              (u/log ::boostagram-tlv-unparseable :error (ex-message e))
-              nil)))
-        (when-let [parsed (get-in tx ["metadata" "boostagram"])]
-          (u/log ::boostagram-from-wallet-fallback
-                 :note "GUIDs unavailable; note will not carry NIP-73 tags")
-          (bg/normalize parsed)))))
+  (let [raw (boostagram-tlv tx)
+        parsed (get-in tx ["metadata" "boostagram"])
+        b (or (when raw
+                (try
+                  (some-> (decode-tlv-value raw) (json/read-value) (bg/normalize))
+                  (catch Exception e
+                    (u/log ::boostagram-tlv-unparseable :error (ex-message e))
+                    nil)))
+              (when parsed
+                (u/log ::boostagram-from-wallet-fallback
+                       :note "GUIDs unavailable; note will not carry NIP-73 tags")
+                (bg/normalize parsed)))]
+    (cond-> b
+      (and b (bg/off-nostr? (bg/normalize parsed))) (assoc :nostr false))))
 
 (def skip-reasons
   "Why a transaction is not a republishable boost, as far as its own metadata
@@ -292,7 +297,9 @@
          (and (nil? tlv-json) (map? wallet)) (assoc :wallet-boostagram wallet))
 
        ;; a boostagram we could read, for something we do not republish
-       b {:skip :not-a-boost :action (:action b)}
+       b (cond-> {:skip :not-a-boost :action (:action b)}
+           ;; for a boost link on the same payment; see nostrbot/tx->boost!
+           (bg/off-nostr? b) (assoc :nostr false))
 
        ;; a TLV record was present, neither hex nor base64 yielded a JSON
        ;; object, and the wallet offered no parsed copy to fall back on

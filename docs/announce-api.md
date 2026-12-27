@@ -66,6 +66,7 @@ In the bot, before the note: the feed must be real and the one its guid names. T
 
 - Send only boosts your app sent and saw settle. A key that announces unpaid boosts is withdrawn.
 - Ask the listener first, and never send a boost whose listener chose not to post it.
+- `"nostr": false` in the boostagram (experimental, [podcast-namespace discussion 809](https://github.com/Podcastindex-org/podcast-namespace/discussions/809)) means the listener chose "Don't post": no Nostr event of any kind is made for that payment. Put it in TLV `7629169` and in the `POST /boost` body too. A boost sent here with it is stored and never posted. `true`, `null` or no field: as before.
 - Do not send a boost whose value block (or the remote item's) already pays `boostr@getalby.com`: that split already posts it.
 - Do not send a boost your app posts to Nostr itself: the boost would have two notes from two npubs.
 - No streams.

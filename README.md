@@ -528,7 +528,7 @@ Stores boostagram metadata.
   - `value_msat_total` (integer, min 1)
   - `timestamp` (ISO-8601 string)
 
-  Optional fields include: `group`, `message`, `app_name`, `app_version`, `sender_id`, `sender_name`, `recipient_name`, `recipient_address`, `value_usd`, `position`, `feed_guid`, `feed_title`, `item_guid`, `item_title`, `publisher_guid`, `publisher_title`, `remote_feed_guid`, `remote_item_guid`, `remote_publisher_guid`.
+  Optional fields include: `group`, `message`, `app_name`, `app_version`, `sender_id`, `sender_name`, `recipient_name`, `recipient_address`, `value_usd`, `position`, `feed_guid`, `feed_title`, `item_guid`, `item_title`, `publisher_guid`, `publisher_title`, `remote_feed_guid`, `remote_item_guid`, `remote_publisher_guid`, `nostr` (experimental: `false` means no Nostr event for this payment, [discussion 809](https://github.com/Podcastindex-org/podcast-namespace/discussions/809)).
 
 - **Success Response (`201 Created`):**
 

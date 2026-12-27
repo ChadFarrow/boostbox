@@ -61,3 +61,11 @@
     (is (nil? (ann/pace-wait (vec (repeat 200 (- now 60000))) now)) "200 in the hour: wait")
     (is (= 0 (ann/pace-wait (vec (repeat 200 (- now 3700000))) now)) "an hour later: go")
     (is (= 200 (count (ann/record-sent (vec (range 300)) now))))))
+
+(deftest an-entry-the-payer-kept-off-nostr-is-a-skip
+  (let [qid (bb/gen-ulid) bid (bb/gen-ulid)]
+    (is (= {:skip :off-nostr :payment-hash (str "api:" bid)}
+           (ann/entry->boost (entry qid bid "nostr" false))))
+    (is (= :off-nostr (:skip (ann/entry->boost (entry qid bid "nostr" " False ")))))
+    (is (nil? (:skip (ann/entry->boost (entry qid bid "nostr" true)))))
+    (is (nil? (:skip (ann/entry->boost (entry qid bid "nostr" nil)))))))

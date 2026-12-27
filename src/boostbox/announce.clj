@@ -89,6 +89,8 @@
       (not (ulid? id)) {:skip :bad-entry}
       (nil? h) {:skip :bad-entry}
       (nil? b) {:skip :no-record :payment-hash h}
+      ;; the payer's choice, before anything about the boost
+      (bg/off-nostr? b) {:skip :off-nostr :payment-hash h}
       (not (bg/boost? b)) {:skip :not-a-boost :payment-hash h}
       (not (and total (<= min-msat total))) {:skip :bad-amount :payment-hash h}
       (or (str/blank? app-name) (str/blank? (str app))) {:skip :no-app :payment-hash h}

@@ -566,6 +566,8 @@
       (if-let [url (bg/boost-link (get tx "description") (:boost-link-origins ctx))]
         (let [linked (fetch-boost-metadata! url)
               b (some->> linked bg/normalize (with-feed-recipient ctx))
+              ;; a TLV that was no boost can still say no for its payment
+              b (cond-> b (and b (bg/off-nostr? result)) (assoc :nostr false))
               ;; MSP reads the name as a keysend carries it, so a name the
               ;; feed supplied goes with the payer's metadata, never over it
               linked (if (and b (:recipient-name b)
@@ -609,9 +611,10 @@
         (skip result)))))
 
 (def skip-reasons
-  "Every reason tx->boost! can give for publishing nothing: whatever the
-   transaction's own metadata says, plus the one only a boost link can."
-  (conj nwc/skip-reasons :boost-link-unreadable :recipient-unnamed))
+  "Every reason on the poll line for publishing nothing: whatever the
+   transaction's own metadata says, plus the two only a boost link can, plus
+   the payer's own no, which poll-once! adds to a boost it still stores."
+  (conj nwc/skip-reasons :boost-link-unreadable :recipient-unnamed :off-nostr))
 
 ;; ~~~~~~~~~~~~~~~~~~~ Publishing ~~~~~~~~~~~~~~~~~~~
 
@@ -945,8 +948,32 @@
         (assoc b :value-msat-total (:msat spent))
         b))))
 
+(defn- stored-boost!
+  "The boost's BoostBox record, {:id :url}: the one it already has, else a new
+   one. `seen` is what the state remembers of this payment."
+  [ctx seen {:keys [boostagram received-msat settled-at boost-url boost-id]}]
+  (cond
+    ;; already stored on an earlier attempt
+    (get seen "url")
+    {:id (get seen "boost_id") :url (get seen "url")}
+
+    ;; the boostagram came from a boost link, so the record it
+    ;; points at is the boost -- POSTing would mint a second
+    ;; copy of something BoostBox already holds
+    boost-url
+    {:id boost-id :url boost-url}
+
+    :else
+    (store-boost! ctx (bg/->boost-payload boostagram {:received-msat received-msat
+                                                      :settled-at settled-at}))))
+
 (defn publish-boost!
   "Store, then publish, then record. Returns the updated state.
+
+   A boost the payer kept off Nostr (bg/off-nostr?) is stored like any other
+   and then done with: no note, no zap receipt looked up on a relay, and no
+   Mastodon post, because bridges carry public Mastodon posts to Nostr.
+   Remembered as `off-nostr`, so it is never read as unfinished.
 
    Ordering matters for idempotency: the BoostBox id is written to state before
    the note is published, so a publish failure retries without minting a second
@@ -956,7 +983,7 @@
    remembered as a `duplicate` of the one already stored (bg/boost-key) and
    neither stored nor announced. It is still a payment, so it is forwarded."
   [{:keys [relays dry-run? min-sats] :as ctx} state
-   {:keys [payment-hash boostagram received-msat settled-at boost-url boost-id source key-boostagram]}]
+   {:keys [payment-hash boostagram received-msat settled-at source key-boostagram] :as boost}]
   (let [;; an announced boost (boostbox.announce): its feed address is the
         ;; app's word, checked by vet-api-feed, and it never teaches the memo
         api? (= :api source)
@@ -992,6 +1019,9 @@
       (get seen "event_id")
       (do (u/log ::boost-already-published :payment-hash payment-hash) state)
 
+      (= "off-nostr" (get seen "skipped"))
+      state
+
       (< sats min-sats)
       (do (u/log ::boost-below-threshold :payment-hash payment-hash :sats sats)
           (remember state {"payment_hash" payment-hash "skipped" "below-threshold"}))
@@ -1014,8 +1044,9 @@
             {state :state remote :ctxt} (remote-feed-context ctx state boostagram)
             publishers (vec (distinct (keep :publisher-guid [host remote])))
             generators (vec (distinct (keep :generator [host remote])))]
-        (if-not (and (bg/feed-listed? boostagram (:publish-feed-guids ctx) publishers)
-                     (bg/generator-listed? (:publish-generators ctx) generators))
+        (cond
+          (not (and (bg/feed-listed? boostagram (:publish-feed-guids ctx) publishers)
+                    (bg/generator-listed? (:publish-generators ctx) generators)))
           ;; not remembered: list the artist, or fix the feed, and a re-read
           ;; of this payment publishes it. Logged once, with what each feed
           ;; named.
@@ -1027,22 +1058,21 @@
                        :publisher-guids publishers
                        :generators generators))
               state)
-          (let [stored (cond
-                         ;; already stored on an earlier attempt
-                         (get seen "url")
-                         {:id (get seen "boost_id") :url (get seen "url")}
 
-                         ;; the boostagram came from a boost link, so the record it
-                         ;; points at is the boost -- POSTing would mint a second
-                         ;; copy of something BoostBox already holds
-                         boost-url
-                         {:id boost-id :url boost-url}
+          ;; Before anything below that asks a relay or builds an event. Keyed
+          ;; like a published boost: another payment of the same boost, from an
+          ;; app that marked only one of them, is then its duplicate.
+          (bg/off-nostr? boostagram)
+          (let [stored (stored-boost! ctx seen (assoc boost :boostagram boostagram))
+                state (remember state (keyed {"payment_hash" payment-hash
+                                              "boost_id" (:id stored)
+                                              "url" (:url stored)
+                                              "skipped" "off-nostr"}))]
+            (save-state! (:state-io ctx) state)
+            state)
 
-                         :else
-                         (store-boost! ctx (bg/->boost-payload
-                                            boostagram
-                                            {:received-msat received-msat
-                                             :settled-at settled-at})))
+          :else
+          (let [stored (stored-boost! ctx seen (assoc boost :boostagram boostagram))
                 state (remember state (keyed {"payment_hash" payment-hash
                                               "boost_id" (:id stored)
                                               "url" (:url stored)}))
@@ -1346,8 +1376,13 @@
         read-ctx (cond-> (assoc ctx :feeds (get state "feeds"))
                    forwarding? (update :actions (fnil into #{"boost"}) (:forward-actions ctx)))
         txs (fetch-transactions! session cursor)
-        results (mapv #(tx->boost! read-ctx %) txs)
         publishable? #(and (:boostagram %) (bg/boost? (:boostagram %) (:actions ctx #{"boost"})))
+        ;; A boost the payer kept off Nostr still goes through publish-boost!,
+        ;; which stores it and announces nothing; the reason is for the logs.
+        off? #(and (publishable? %) (bg/off-nostr? (:boostagram %)))
+        results (mapv #(let [r (tx->boost! read-ctx %)]
+                         (cond-> r (off? r) (assoc :skip :off-nostr)))
+                      txs)
         boosts (->> results (filter publishable?) (sort-by #(or (:settled-at %) 0)))
         forward-only (count (remove publishable? (filter :boostagram results)))
         skipped (frequencies (keep :skip results))
@@ -1379,7 +1414,7 @@
              :action (:action r)
              :url (:url r)
              :recipient-address (:recipient-address r)))
-    (u/log ::poll :transactions (count txs) :boosts (count boosts)
+    (u/log ::poll :transactions (count txs) :boosts (count (remove off? boosts))
            :forward-only forward-only :skipped skipped :cursor cursor
            :held-at hold-at)
     ;; A payment that is forwarded but never published (a stream, with the default
